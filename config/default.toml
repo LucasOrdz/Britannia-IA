@@ -1,0 +1,30 @@
+# Configuración base de Britannia AI.
+# Los secretos (como DISCORD_TOKEN) NO van en este archivo: se leen de variables de entorno.
+# Un archivo alternativo se puede indicar con la variable de entorno BRITANNIA_CONFIG.
+
+[app]
+name = "britannia-ai"
+environment = "development" # development | testing | production
+
+[discord]
+# Opcional: ID del servidor de pruebas para registrar los comandos solo ahí
+# (se muestran al instante). Si se omite, se registran globalmente.
+ guild_id = 1345154829940691055
+
+[ai]
+# Proveedor: "openrouter" o "nvidia" (API compatible con OpenAI).
+# La clave de API NO va aquí: se lee de OPENROUTER_API_KEY o NVIDIA_API_KEY.
+# "gemini" está reservado para la Fase 11 (API nativa).
+provider = "openrouter"
+model = "deepseek/deepseek-chat-v3-0324:free"
+# Modelos de respaldo, en orden, si el principal falla o alcanza el límite (429).
+fallback_models = []
+max_tokens = 1024
+timeout_seconds = 30
+
+[database]
+url = "sqlite://data/britannia.db?mode=rwc"
+
+[logging]
+level = "info" # error | warn | info | debug | trace
+format = "pretty" # pretty | json

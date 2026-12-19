@@ -1,0 +1,33 @@
+[package]
+name = "britannia-ai"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Agente de administración de servidores Discord con modelos de IA gratuitos"
+publish = false
+
+[dependencies]
+# Runtime asíncrono
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+
+# Serialización
+serde = { version = "=1.0.230", features = ["derive"] }
+toml = "=1.2.3"
+
+# Configuración, logging y errores
+dotenvy = "=0.15.7"
+tracing = "=0.1.45"
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter", "fmt", "json"] }
+anyhow = "=1.0.105"
+thiserror = "=2.0.21"
+
+# Discord (Fase 2)
+serenity = { version = "=0.12.5", features = ["client", "gateway", "rustls_backend", "model", "cache"] }
+poise = "=0.7.1"
+
+# IA (Fase 3): cliente HTTP y JSON
+reqwest = { version = "=0.13.5", features = ["json"] }
+serde_json = "=1.0.157"
+
+# Dependencias del stack que se agregan con versión exacta al llegar a su fase:
+# - Fase 4 (persistencia): sqlx = "=0.9.1"
