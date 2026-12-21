@@ -2,7 +2,8 @@
 name = "britannia-ai"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+# sqlx 0.9.1 (persistencia) exige Rust 1.94; mantenemos el mínimo real.
+rust-version = "1.94"
 description = "Agente de administración de servidores Discord con modelos de IA gratuitos"
 publish = false
 
@@ -29,5 +30,7 @@ poise = "=0.7.1"
 reqwest = { version = "=0.13.5", features = ["json"] }
 serde_json = "=1.0.157"
 
-# Dependencias del stack que se agregan con versión exacta al llegar a su fase:
-# - Fase 4 (persistencia): sqlx = "=0.9.1"
+# Persistencia (Fase 4): SQLite con el runtime de tokio.
+# No se usan las macros de consulta en tiempo de compilación: solo consultas
+# dinámicas validadas en ejecución, para no exigir una base de datos al compilar.
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }

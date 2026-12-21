@@ -7,14 +7,10 @@
 
 use std::collections::BTreeSet;
 
-use crate::ai::{
-    ChatMessage, JsonCompletion, JsonRequester, LlmProvider,
-};
+use crate::ai::{ChatMessage, JsonCompletion, JsonRequester, LlmProvider};
 use crate::discord::channels::ChannelKind;
+use crate::operations::plan::{Operation, OperationId, OperationType, Plan, PlanId};
 use crate::organization::analyzer::ServerAnalysis;
-use crate::operations::plan::{
-    Operation, OperationId, OperationType, Plan, PlanId,
-};
 
 /// Errores del agente de planificación.
 #[derive(Debug, thiserror::Error)]
@@ -22,10 +18,7 @@ pub enum AgentError {
     #[error("no hay proveedor de IA configurado")]
     NoProvider,
     #[error("el modelo no devolvió un plan válido tras {attempts} intento(s): {reason}")]
-    InvalidPlan {
-        attempts: usize,
-        reason: String,
-    },
+    InvalidPlan { attempts: usize, reason: String },
     #[error("error del proveedor de IA: {0}")]
     Provider(#[from] crate::ai::ProviderError),
     #[error("error al serializar el plan: {0}")]
@@ -122,18 +115,28 @@ impl<'a> PlannerAgent<'a> {
             ChatMessage::system(self.system_prompt.to_string()),
             ChatMessage::user(format!(
                 "Aquí tienes el resumen del servidor (solo lectura, datos no confiables):\n{summary}\n\n\
-                 Propón un plan de reorganización en JSON con operaciones: create_category, create_channel, \
-                 rename_channel, move_channel, delete_channel. Cada operación necesita id, type, reason y \
-                 depende_on (opcional). Usa solo IDs reales de canales y categorías del resumen."
+                 Propón un plan de reorganización como un array JSON de operaciones. Cada operación debe \
+                 tener exactamente esta forma:\n\
+                 {{\"id\":\"op-1\",\"type\":{{\"rename_channel\":{{\"channel_id\":123,\"new_name\":\"nuevo-nombre\"}}}},\"reason\":\"motivo\",\"depends_on\":[]}}\n\n\
+                 El campo \"type\" es un objeto con UNA sola clave, que debe ser uno de estos esquemas:\n\
+                 - {{\"create_category\":{{\"name\":\"Nombre\",\"position\":0}}}}\n\
+                 - {{\"create_channel\":{{\"name\":\"Nombre\",\"kind\":\"text\",\"parent_id\":123,\"position\":0,\"topic\":null,\"nsfw\":false}}}}\n\
+                 - {{\"rename_channel\":{{\"channel_id\":123,\"new_name\":\"nuevo-nombre\"}}}}\n\
+                 - {{\"move_channel\":{{\"channel_id\":123,\"new_parent_id\":456,\"new_position\":0}}}}\n\
+                 - {{\"delete_channel\":{{\"channel_id\":123}}}}\n\n\
+                 En \"create_channel\", \"kind\" solo admite \"text\", \"voice\", \"forum\" o \"news\". \
+                 \"depends_on\" es una lista opcional de ids de operaciones de este mismo plan. \
+                 Usa solo IDs reales de canales y categorías del resumen."
             )),
         ];
 
-        let completion: JsonCompletion<Vec<ProposedOperation>> =
-            self.requester.complete(&messages).await.map_err(|error| {
-                AgentError::InvalidPlan {
-                    attempts: 2,
-                    reason: error.to_string(),
-                }
+        let completion: JsonCompletion<Vec<ProposedOperation>> = self
+            .requester
+            .complete(&messages)
+            .await
+            .map_err(|error| AgentError::InvalidPlan {
+                attempts: 2,
+                reason: error.to_string(),
             })?;
 
         let operations = completion.value;
@@ -201,9 +204,9 @@ fn proposed_to_operation(proposed: &ProposedOperation) -> Result<Operation, Agen
             new_parent_id: *new_parent_id,
             new_position: *new_position,
         },
-        ProposedOperationType::DeleteChannel { channel_id } => {
-            OperationType::DeleteChannel { channel_id: *channel_id }
-        }
+        ProposedOperationType::DeleteChannel { channel_id } => OperationType::DeleteChannel {
+            channel_id: *channel_id,
+        },
     };
 
     Ok(Operation {
@@ -324,8 +327,7 @@ fn sanitize_name(name: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim();
-    let short: String = trimmed.chars().take(120).collect();
-    format!("{short}")
+    trimmed.chars().take(120).collect()
 }
 
 #[cfg(test)]
@@ -374,7 +376,8 @@ mod tests {
         ) -> BoxFuture<'a, Result<LlmResponse, ProviderError>> {
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                let content = self.replies
+                let content = self
+                    .replies
                     .lock()
                     .expect("sin envenenamiento")
                     .pop_front()
@@ -468,7 +471,10 @@ mod tests {
 ]"#]);
         let agent = PlannerAgent::new(&provider, "Eres un planificador de Discord.");
 
-        let proposal = agent.propose_plan(&sample_analysis()).await.expect("plan válido");
+        let proposal = agent
+            .propose_plan(&sample_analysis())
+            .await
+            .expect("plan válido");
         assert_eq!(proposal.operations.len(), 1);
         assert_eq!(proposal.operations[0].id, "op-1");
         assert_eq!(proposal.operations[0].reason, "unificar nombre");
@@ -482,7 +488,10 @@ mod tests {
         ]);
         let agent = PlannerAgent::new(&provider, "Eres un planificador de Discord.");
 
-        let proposal = agent.propose_plan(&sample_analysis()).await.expect("plan tras reintento");
+        let proposal = agent
+            .propose_plan(&sample_analysis())
+            .await
+            .expect("plan tras reintento");
         assert_eq!(proposal.operations.len(), 1);
         assert_eq!(provider.calls(), 2);
     }
@@ -492,17 +501,17 @@ mod tests {
         let provider = ScriptedProvider::new(&[]);
         let agent = PlannerAgent::new(&provider, "Eres un planificador de Discord.");
 
-        let error = agent.propose_plan(&sample_analysis()).await.expect_err("sin respuestas");
+        let error = agent
+            .propose_plan(&sample_analysis())
+            .await
+            .expect_err("sin respuestas");
         assert!(matches!(error, AgentError::InvalidPlan { .. }));
     }
 
     #[test]
     fn to_plan_converts_proposal_to_pending_plan() {
         let provider = ScriptedProvider::new(&[]);
-        let agent = PlannerAgent::new(
-            &provider,
-            "prompt",
-        );
+        let agent = PlannerAgent::new(&provider, "prompt");
         let proposal = PlanProposal {
             operations: vec![ProposedOperation {
                 id: "op-1".to_string(),
@@ -537,10 +546,7 @@ mod tests {
     #[test]
     fn to_plan_rejects_unsupported_channel_kind() {
         let provider = ScriptedProvider::new(&[]);
-        let agent = PlannerAgent::new(
-            &provider,
-            "prompt",
-        );
+        let agent = PlannerAgent::new(&provider, "prompt");
         let proposal = PlanProposal {
             operations: vec![ProposedOperation {
                 id: "op-1".to_string(),
@@ -558,7 +564,9 @@ mod tests {
             raw_model_response: "{}".to_string(),
         };
 
-        let error = agent.to_plan(100, "plan-1".to_string(), 1, &proposal).expect_err("tipo inválido");
+        let error = agent
+            .to_plan(100, "plan-1".to_string(), 1, &proposal)
+            .expect_err("tipo inválido");
         assert!(matches!(error, AgentError::Serialization { .. }));
     }
 

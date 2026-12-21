@@ -67,6 +67,7 @@ pub trait DiscordOperator: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, String>> + Send + '_>>;
 
     /// Crea un canal dentro de una categoría opcional.
+    #[allow(clippy::too_many_arguments)]
     fn create_channel(
         &self,
         guild_id: u64,
@@ -147,9 +148,10 @@ impl Executor {
                 .enumerate()
                 .filter(|(_, op)| op.state == OperationState::Pending)
                 .filter(|(_, op)| {
-                    op.depends_on
-                        .iter()
-                        .all(|dep| done_ids.iter().any(|done| done == dep) || failed_ids.iter().any(|failed| failed == dep))
+                    op.depends_on.iter().all(|dep| {
+                        done_ids.iter().any(|done| done == dep)
+                            || failed_ids.iter().any(|failed| failed == dep)
+                    })
                 })
                 .map(|(idx, _)| idx)
                 .collect();
@@ -173,11 +175,7 @@ impl Executor {
                         state: OperationState::Skipped,
                         error: Some("dependencia fallida".to_string()),
                     });
-                    if let Some(op) = plan
-                        .operations
-                        .iter_mut()
-                        .find(|op| op.id == op_id)
-                    {
+                    if let Some(op) = plan.operations.iter_mut().find(|op| op.id == op_id) {
                         op.state = OperationState::Skipped;
                         op.last_error = Some("dependencia fallida".to_string());
                     }
@@ -185,9 +183,7 @@ impl Executor {
                     continue;
                 }
 
-                let result = self
-                    .execute_operation(operator, guild_id, &operation)
-                    .await;
+                let result = self.execute_operation(operator, guild_id, &operation).await;
 
                 match result.state {
                     OperationState::Done => {
@@ -212,12 +208,12 @@ impl Executor {
         }
 
         // Estado final del plan.
-        if failed_ids.is_empty() && plan.operations.iter().all(|op| {
-            matches!(
-                op.state,
-                OperationState::Done | OperationState::Skipped
-            )
-        }) {
+        if failed_ids.is_empty()
+            && plan
+                .operations
+                .iter()
+                .all(|op| matches!(op.state, OperationState::Done | OperationState::Skipped))
+        {
             plan.state = PlanState::Completed;
         } else {
             plan.state = PlanState::Failed;
@@ -246,12 +242,10 @@ impl Executor {
 
         for attempt in 1..=self.max_retries {
             let result = match &operation.r#type {
-                OperationType::CreateCategory { name, position } => {
-                    operator
-                        .create_category(guild_id, name, *position)
-                        .await
-                        .map(|_| ())
-                }
+                OperationType::CreateCategory { name, position } => operator
+                    .create_category(guild_id, name, *position)
+                    .await
+                    .map(|_| ()),
                 OperationType::CreateChannel {
                     name,
                     kind,
@@ -279,9 +273,11 @@ impl Executor {
                     channel_id,
                     new_parent_id,
                     new_position,
-                } => operator
-                    .move_channel(*channel_id, *new_parent_id, *new_position)
-                    .await,
+                } => {
+                    operator
+                        .move_channel(*channel_id, *new_parent_id, *new_position)
+                        .await
+                }
                 OperationType::DeleteChannel { channel_id } => {
                     operator.delete_channel(*channel_id).await
                 }
@@ -331,14 +327,14 @@ fn backoff(attempt: u32) -> std::time::Duration {
 
 /// Referencia a la operación propia (solo para evitar advertencias de
 /// variable sin usar en la rama de creación).
-fn plan_operation_by_id<'a>(operation: &'a Operation) -> &'a Operation {
+fn plan_operation_by_id(operation: &Operation) -> &Operation {
     operation
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::operations::plan::{PlanState};
+    use crate::operations::plan::PlanState;
 
     /// Operador simulado que registra las llamadas y permite inyectar fallos.
     #[derive(Debug, Clone, Default)]
@@ -370,13 +366,17 @@ mod tests {
             _guild_id: u64,
             name: &str,
             _position: Option<u16>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, String>> + Send + '_>> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, String>> + Send + '_>>
+        {
             let calls = self.calls.clone();
             let fail_next = self.fail_next.clone();
             let name = name.to_string();
             Box::pin(async move {
                 let id = "cat-nuevo".to_string();
-                calls.lock().expect("sin envenenamiento").push(format!("create_category {name} -> {id}"));
+                calls
+                    .lock()
+                    .expect("sin envenenamiento")
+                    .push(format!("create_category {name} -> {id}"));
                 let mut fail_next = fail_next.lock().expect("sin envenenamiento");
                 if fail_next.iter().any(|id| id == "create_category") {
                     fail_next.retain(|id| id != "create_category");
@@ -395,7 +395,8 @@ mod tests {
             _position: Option<u16>,
             _topic: Option<String>,
             _nsfw: bool,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, String>> + Send + '_>> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, String>> + Send + '_>>
+        {
             let calls = self.calls.clone();
             let name = name.to_string();
             Box::pin(async move {
@@ -411,14 +412,23 @@ mod tests {
             &self,
             channel_id: u64,
             new_name: &str,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>>
+        {
             let calls = self.calls.clone();
             let fail_next = self.fail_next.clone();
             let new_name = new_name.to_string();
             Box::pin(async move {
                 let id = format!("rename-{channel_id}");
-                if fail_next.lock().expect("sin envenenamiento").iter().any(|f| f == &id) {
-                    fail_next.lock().expect("sin envenenamiento").retain(|f| f != &id);
+                if fail_next
+                    .lock()
+                    .expect("sin envenenamiento")
+                    .iter()
+                    .any(|f| f == &id)
+                {
+                    fail_next
+                        .lock()
+                        .expect("sin envenenamiento")
+                        .retain(|f| f != &id);
                     return Err("canal no encontrado".to_string());
                 }
                 calls
@@ -434,7 +444,8 @@ mod tests {
             channel_id: u64,
             _new_parent_id: Option<u64>,
             _new_position: Option<u16>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>>
+        {
             let calls = self.calls.clone();
             Box::pin(async move {
                 calls
@@ -448,7 +459,8 @@ mod tests {
         fn delete_channel(
             &self,
             channel_id: u64,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>>
+        {
             let calls = self.calls.clone();
             Box::pin(async move {
                 calls
@@ -480,18 +492,24 @@ mod tests {
             100,
             1,
             vec![
-                operation("op-1", OperationType::CreateCategory {
-                    name: "Categoria".to_string(),
-                    position: None,
-                }),
-                operation("op-2", OperationType::CreateChannel {
-                    name: "canal".to_string(),
-                    kind: ChannelKind::Text,
-                    parent_id: None,
-                    position: None,
-                    topic: None,
-                    nsfw: false,
-                }),
+                operation(
+                    "op-1",
+                    OperationType::CreateCategory {
+                        name: "Categoria".to_string(),
+                        position: None,
+                    },
+                ),
+                operation(
+                    "op-2",
+                    OperationType::CreateChannel {
+                        name: "canal".to_string(),
+                        kind: ChannelKind::Text,
+                        parent_id: None,
+                        position: None,
+                        topic: None,
+                        nsfw: false,
+                    },
+                ),
             ],
         );
         plan.operations[1].depends_on = vec!["op-1".to_string()];
@@ -517,15 +535,21 @@ mod tests {
             100,
             1,
             vec![
-                operation("op-1", OperationType::RenameChannel {
-                    channel_id: 1,
-                    new_name: "nuevo".to_string(),
-                }),
-                operation("op-2", OperationType::MoveChannel {
-                    channel_id: 2,
-                    new_parent_id: None,
-                    new_position: None,
-                }),
+                operation(
+                    "op-1",
+                    OperationType::RenameChannel {
+                        channel_id: 1,
+                        new_name: "nuevo".to_string(),
+                    },
+                ),
+                operation(
+                    "op-2",
+                    OperationType::MoveChannel {
+                        channel_id: 2,
+                        new_parent_id: None,
+                        new_position: None,
+                    },
+                ),
             ],
         );
         plan.operations[1].depends_on = vec!["op-1".to_string()];

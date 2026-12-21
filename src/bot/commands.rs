@@ -6,8 +6,10 @@ use std::time::Duration;
 use crate::ai::PlannerAgent;
 use crate::bot::permissions::check_analyze;
 use crate::bot::{Context, Error};
+use crate::database::{StoredPlan, repository};
 use crate::discord::guild::GuildSnapshot;
-use crate::operations::validate_plan;
+use crate::operations::plan::Plan;
+use crate::operations::validation::{BotAuthority, ValidationReport, validate_plan_with_authority};
 use crate::organization::analyzer::ServerAnalysis;
 
 /// Muestra el estado del bot y un resumen básico del servidor.
@@ -56,7 +58,7 @@ pub async fn status(ctx: Context<'_>) -> Result<(), Error> {
                 .join("`, `");
             let _ = writeln!(
                 message,
-                "- IA: proveedor `{}` listo (modelos: `{}`; sin comandos de IA hasta la Fase 4)",
+                "- IA: proveedor `{}` listo (modelos: `{}`; lo usa `/organize`)",
                 provider.name().replace('`', "'"),
                 models
             );
@@ -69,7 +71,10 @@ pub async fn status(ctx: Context<'_>) -> Result<(), Error> {
             );
         }
     }
-    let _ = write!(message, "- Comandos: `/status`, `/analyze`");
+    let _ = write!(
+        message,
+        "- Comandos: `/status`, `/analyze`, `/organize`, `/plan`"
+    );
 
     reply_ephemeral(ctx, message).await
 }
@@ -217,8 +222,9 @@ pub async fn organize(ctx: Context<'_>) -> Result<(), Error> {
     };
 
     // Validación determinista contra el servidor real (IDs reales, nombres,
-    // jerarquía, límites de Discord).
-    let validation = validate_plan(&plan, &snapshot, true);
+    // jerarquía, límites de Discord) y permisos del bot si están en caché.
+    let authority = bot_authority(ctx);
+    let validation = validate_plan_with_authority(&plan, &snapshot, true, authority.as_ref());
 
     if !validation.valid {
         let errores: Vec<String> = validation
@@ -236,20 +242,203 @@ pub async fn organize(ctx: Context<'_>) -> Result<(), Error> {
         .await;
     }
 
+    // Persistencia real: el plan validado se guarda aislado por servidor.
+    if let Err(error) = repository::save_plan(&ctx.data().db, &plan, ctx.author().id.get()).await {
+        return reply_ephemeral(
+            ctx,
+            format!("El plan es válido, pero no se pudo guardar en SQLite: {error}"),
+        )
+        .await;
+    }
+
     // Vista previa obligatoria (solo lectura): mostrar resumen sin ejecutar.
     let preview = format_plan_preview(&plan, &validation);
     reply_ephemeral(ctx, preview).await
 }
 
+/// Construye el contexto de permisos/jerarquía del bot desde la caché.
+///
+/// Es síncrona a propósito: el préstamo de la caché no cruza ningún `await`.
+/// Si el miembro del bot no está en la caché (servidores muy grandes), se
+/// devuelve `None` y la validación sigue siendo estructural.
+fn bot_authority(ctx: Context<'_>) -> Option<BotAuthority> {
+    let guild_id = ctx.guild_id()?;
+    let guild = guild_id.to_guild_cached(ctx.serenity_context())?;
+    let bot_id = ctx.serenity_context().cache.current_user().id;
+    let member = guild.members.get(&bot_id)?;
+    let permissions = guild.member_permissions(member);
+
+    let top_role_position = member
+        .roles
+        .iter()
+        .filter_map(|role_id| guild.roles.get(role_id))
+        .map(|role| role.position)
+        .max()
+        .unwrap_or(0);
+
+    Some(BotAuthority {
+        can_manage_channels: crate::discord::permissions::satisfies(
+            permissions,
+            poise::serenity_prelude::Permissions::MANAGE_CHANNELS,
+        ),
+        top_role_position,
+        // Las operaciones actuales solo tocan canales; los objetivos de rol
+        // se completarán cuando existan operaciones sobre roles.
+        target_roles: Vec::new(),
+    })
+}
+
+/// Consulta los planes guardados en SQLite.
+///
+/// Sin argumento lista los últimos planes del servidor; con `id` muestra el
+/// detalle de un plan concreto. Todo se filtra por `guild_id`.
+#[poise::command(slash_command, guild_only)]
+pub async fn plan(
+    ctx: Context<'_>,
+    #[description = "ID del plan (se omite para listar los últimos)"] id: Option<String>,
+) -> Result<(), Error> {
+    let permission = check_analyze(ctx).await;
+    if let Some(message) = permission.denial_message("plan") {
+        return reply_ephemeral(ctx, message).await;
+    }
+
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+    let guild_id = guild_id.get();
+    let requested_id = id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    match requested_id {
+        Some(plan_id) => {
+            let stored = match repository::get_plan(&ctx.data().db, guild_id, plan_id).await {
+                Ok(Some(stored)) => stored,
+                Ok(None) => {
+                    return reply_ephemeral(
+                        ctx,
+                        format!(
+                            "No encontré el plan `{}` en este servidor.",
+                            plan_id.replace('`', "'")
+                        ),
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    return reply_ephemeral(
+                        ctx,
+                        format!("No se pudo leer el plan desde SQLite: {error}"),
+                    )
+                    .await;
+                }
+            };
+            reply_ephemeral(ctx, format_stored_plan(&stored)).await
+        }
+        None => {
+            let plans = match repository::list_plans(&ctx.data().db, guild_id, 10).await {
+                Ok(plans) => plans,
+                Err(error) => {
+                    return reply_ephemeral(
+                        ctx,
+                        format!("No se pudieron listar los planes desde SQLite: {error}"),
+                    )
+                    .await;
+                }
+            };
+            if plans.is_empty() {
+                return reply_ephemeral(
+                    ctx,
+                    "Todavía no hay planes guardados en este servidor. Usa `/organize` para generar uno.",
+                )
+                .await;
+            }
+            reply_ephemeral(ctx, format_plan_list(&plans)).await
+        }
+    }
+}
+
+/// Formatea la lista de los últimos planes del servidor.
+fn format_plan_list(plans: &[StoredPlan]) -> String {
+    let mut message = String::new();
+    let _ = writeln!(message, "**Últimos planes del servidor**");
+    for stored in plans {
+        let _ = writeln!(
+            message,
+            "- `{}` · {} · v{} · {} operación(es) · creado {}",
+            stored.id.replace('`', "'"),
+            stored.state,
+            stored.version,
+            stored.operation_count(),
+            stored.created_at
+        );
+    }
+    message.push_str("\nPara ver el detalle usa `/plan id:<id>`.");
+    message
+}
+
+/// Formatea el detalle de un plan guardado.
+fn format_stored_plan(stored: &StoredPlan) -> String {
+    let plan = &stored.plan;
+    let mut message = String::new();
+    let _ = writeln!(message, "**Plan `{}`**", stored.id.replace('`', "'"));
+    let _ = writeln!(
+        message,
+        "Estado: {} · Versión: {} · Servidor ID: {}",
+        stored.state, stored.version, stored.guild_id
+    );
+    let _ = writeln!(
+        message,
+        "Creado por el usuario ID {} · Creado: {} · Actualizado: {}",
+        stored.created_by, stored.created_at, stored.updated_at
+    );
+    let _ = writeln!(
+        message,
+        "Operaciones: {} (creaciones {}, movimientos {}, renombrados {}, eliminaciones {})",
+        plan.summary.total_operations,
+        plan.summary.creations,
+        plan.summary.moves,
+        plan.summary.renames,
+        plan.summary.deletions,
+    );
+
+    if plan.summary.destructive_operations {
+        message.push_str("\n⚠️ Este plan incluye **eliminaciones** (operación destructiva).\n");
+    }
+    if plan.summary.mass_operations {
+        message.push_str("\n⚠️ Este es un plan **masivo**.\n");
+    }
+
+    message.push_str("\n**Operaciones:**\n");
+    for operation in &plan.operations {
+        let _ = writeln!(
+            message,
+            "- `{}` ({}) · {} · {}",
+            operation.id.replace('`', "'"),
+            operation_type_label(&operation.r#type),
+            operation.state,
+            operation.reason
+        );
+        if let Some(error) = &operation.last_error {
+            let _ = writeln!(message, "  último error: {error}");
+        }
+    }
+
+    message
+}
+
 /// Genera el texto de vista previa de un plan válido, listo para aprobarse.
-fn format_plan_preview(plan: &crate::operations::plan::Plan, _validation: &crate::operations::validation::ValidationReport) -> String {
+fn format_plan_preview(plan: &Plan, _validation: &ValidationReport) -> String {
     let mut message = String::new();
     let _ = writeln!(
         message,
         "**Plan de reorganización (vista previa — solo lectura)**"
     );
     let _ = writeln!(message, "ID: {} · Versión: {}", plan.id, plan.version);
-    let _ = writeln!(message, "Estado: pendiente de aprobación");
+    let _ = writeln!(
+        message,
+        "Estado: pendiente de aprobación (guardado en SQLite)"
+    );
     let _ = writeln!(message, "Servidor ID: {}", plan.guild_id);
     let _ = writeln!(
         message,
@@ -265,7 +454,9 @@ fn format_plan_preview(plan: &crate::operations::plan::Plan, _validation: &crate
         message.push_str("\n⚠️ Este plan incluye **eliminaciones** (operación destructiva).\n");
     }
     if plan.summary.mass_operations {
-        message.push_str("\n⚠️ Este es un plan **masivo** (más de 5 operaciones o más de 2 eliminaciones).\n");
+        message.push_str(
+            "\n⚠️ Este es un plan **masivo** (más de 5 operaciones o más de 2 eliminaciones).\n",
+        );
     }
 
     message.push_str("\n**Operaciones propuestas:**\n");
@@ -280,8 +471,8 @@ fn format_plan_preview(plan: &crate::operations::plan::Plan, _validation: &crate
     }
 
     message.push_str(
-        "\nPara ejecutar este plan usa `/approve <id del plan>`. \
-         Las eliminaciones y los planes masivos requieren confirmación adicional.",
+        "\nEl plan quedó guardado como pendiente de aprobación. \
+         El comando `/approve` se habilitará en la Fase 5 (todavía no está disponible).",
     );
     message
 }

@@ -16,7 +16,8 @@ pub type PlanId = String;
 pub type GuildId = u64;
 
 /// Estado de un plan, siguiendo el ciclo de vida del AGENTS.md.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PlanState {
     #[default]
     /// La IA propuso el plan y Rust lo validó; pendiente de aprobación.
@@ -33,6 +34,20 @@ pub enum PlanState {
     Cancelled,
 }
 
+impl PlanState {
+    /// Clave estable en inglés para guardar en SQLite.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Executing => "executing",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
 impl std::fmt::Display for PlanState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -47,7 +62,8 @@ impl std::fmt::Display for PlanState {
 }
 
 /// Estado individual de cada operación dentro de un plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OperationState {
     #[default]
     /// Esperando a ejecutarse (o a que se resuelvan sus dependencias).
@@ -60,6 +76,19 @@ pub enum OperationState {
     Failed,
     /// Se omitió porque una operación previa falló.
     Skipped,
+}
+
+impl OperationState {
+    /// Clave estable en inglés para guardar en SQLite.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
 }
 
 impl std::fmt::Display for OperationState {
@@ -78,13 +107,11 @@ impl std::fmt::Display for OperationState {
 ///
 /// Todas las variantes usan siempre IDs reales del servidor y nunca
 /// nombres inventados para referirse a un recurso existente.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OperationType {
     /// Crear una categoría nueva.
-    CreateCategory {
-        name: String,
-        position: Option<u16>,
-    },
+    CreateCategory { name: String, position: Option<u16> },
     /// Crear un canal de texto, voz u otro tipo dentro de una categoría.
     CreateChannel {
         name: String,
@@ -95,10 +122,7 @@ pub enum OperationType {
         nsfw: bool,
     },
     /// Renombrar un canal o categoría existente (por ID real).
-    RenameChannel {
-        channel_id: u64,
-        new_name: String,
-    },
+    RenameChannel { channel_id: u64, new_name: String },
     /// Mover un canal o categoría a otra categoría y/o posición.
     MoveChannel {
         channel_id: u64,
@@ -106,13 +130,11 @@ pub enum OperationType {
         new_position: Option<u16>,
     },
     /// Eliminar un canal o categoría (operación destructiva).
-    DeleteChannel {
-        channel_id: u64,
-    },
+    DeleteChannel { channel_id: u64 },
 }
 
 /// Una operación individual dentro de un plan.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Operation {
     /// Identificador único de la operación dentro del plan (ej. "op-1").
     pub id: OperationId,
@@ -129,7 +151,7 @@ pub struct Operation {
 }
 
 /// Resumen legible del plan, para mostrar al usuario antes de aprobar.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct PlanSummary {
     pub total_operations: usize,
     pub creations: usize,
@@ -166,7 +188,7 @@ impl PlanSummary {
 }
 
 /// Un plan completo propuesto por la IA y validado por Rust.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Plan {
     /// Identificador único del plan.
     pub id: PlanId,
@@ -223,7 +245,7 @@ impl Plan {
             .filter(|op| {
                 op.depends_on
                     .iter()
-                    .all(|dep| done_ids.iter().any(|done| *done == dep.as_str()))
+                    .all(|dep| done_ids.contains(&dep.as_str()))
             })
             .collect()
     }
@@ -274,27 +296,39 @@ mod tests {
     #[test]
     fn summary_counts_operation_types() {
         let operations = vec![
-            op("a", OperationType::CreateCategory {
-                name: "Cat".to_string(),
-                position: None,
-            }),
-            op("b", OperationType::CreateChannel {
-                name: "canal".to_string(),
-                kind: ChannelKind::Text,
-                parent_id: None,
-                position: None,
-                topic: None,
-                nsfw: false,
-            }),
-            op("c", OperationType::RenameChannel {
-                channel_id: 1,
-                new_name: "nuevo".to_string(),
-            }),
-            op("d", OperationType::MoveChannel {
-                channel_id: 2,
-                new_parent_id: None,
-                new_position: None,
-            }),
+            op(
+                "a",
+                OperationType::CreateCategory {
+                    name: "Cat".to_string(),
+                    position: None,
+                },
+            ),
+            op(
+                "b",
+                OperationType::CreateChannel {
+                    name: "canal".to_string(),
+                    kind: ChannelKind::Text,
+                    parent_id: None,
+                    position: None,
+                    topic: None,
+                    nsfw: false,
+                },
+            ),
+            op(
+                "c",
+                OperationType::RenameChannel {
+                    channel_id: 1,
+                    new_name: "nuevo".to_string(),
+                },
+            ),
+            op(
+                "d",
+                OperationType::MoveChannel {
+                    channel_id: 2,
+                    new_parent_id: None,
+                    new_position: None,
+                },
+            ),
             op("e", OperationType::DeleteChannel { channel_id: 3 }),
             op("f", OperationType::DeleteChannel { channel_id: 4 }),
             op("g", OperationType::DeleteChannel { channel_id: 5 }),
@@ -314,26 +348,35 @@ mod tests {
     #[test]
     fn next_operations_respects_dependencies() {
         let operations = vec![
-            op("op-1", OperationType::CreateCategory {
-                name: "Cat".to_string(),
-                position: None,
-            }),
-            op("op-2", OperationType::CreateChannel {
-                name: "canal".to_string(),
-                kind: ChannelKind::Text,
-                parent_id: None,
-                position: None,
-                topic: None,
-                nsfw: false,
-            }),
-            op("op-3", OperationType::CreateChannel {
-                name: "canal 2".to_string(),
-                kind: ChannelKind::Text,
-                parent_id: None,
-                position: None,
-                topic: None,
-                nsfw: false,
-            }),
+            op(
+                "op-1",
+                OperationType::CreateCategory {
+                    name: "Cat".to_string(),
+                    position: None,
+                },
+            ),
+            op(
+                "op-2",
+                OperationType::CreateChannel {
+                    name: "canal".to_string(),
+                    kind: ChannelKind::Text,
+                    parent_id: None,
+                    position: None,
+                    topic: None,
+                    nsfw: false,
+                },
+            ),
+            op(
+                "op-3",
+                OperationType::CreateChannel {
+                    name: "canal 2".to_string(),
+                    kind: ChannelKind::Text,
+                    parent_id: None,
+                    position: None,
+                    topic: None,
+                    nsfw: false,
+                },
+            ),
         ];
         // op-2 y op-3 dependen de op-1 (crear categoría primero).
         let mut operations = operations;
@@ -349,16 +392,17 @@ mod tests {
 
     #[test]
     fn plan_is_finished_when_all_operations_are_terminal() {
-        let mut operations = vec![
-            op("a", OperationType::CreateChannel {
+        let mut operations = vec![op(
+            "a",
+            OperationType::CreateChannel {
                 name: "c".to_string(),
                 kind: ChannelKind::Text,
                 parent_id: None,
                 position: None,
                 topic: None,
                 nsfw: false,
-            }),
-        ];
+            },
+        )];
         operations[0].state = OperationState::Done;
 
         let plan = Plan::new_pending("plan-1".to_string(), 100, 1, operations);

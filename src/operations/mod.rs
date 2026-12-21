@@ -11,6 +11,9 @@ pub mod plan;
 pub mod validation;
 
 pub use approval::ApprovalFlow;
-pub use executor::{Executor, ExecutionResult, ExecutionOutcome};
+pub use executor::{ExecutionOutcome, ExecutionResult, Executor};
 pub use plan::{Operation, OperationState, OperationType, Plan, PlanState, PlanSummary};
-pub use validation::{validate_plan, ValidationError, ValidationReport};
+pub use validation::{
+    BotAuthority, RoleTarget, ValidationError, ValidationReport, validate_plan,
+    validate_plan_with_authority,
+};

@@ -4,7 +4,10 @@ use poise::serenity_prelude as serenity;
 use serenity::{ChannelType, GuildChannel, PermissionOverwrite, PermissionOverwriteType};
 
 /// Tipo de canal relevante para el análisis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum ChannelKind {
     Text,
     News,

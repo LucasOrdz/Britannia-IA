@@ -52,8 +52,15 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     };
 
+    // Base de datos SQLite: crea el archivo/directorios si faltan y aplica el
+    // esquema idempotente antes de conectar con Discord.
+    let db = britannia_ai::database::init_pool(&settings.database.url)
+        .await
+        .context("no se pudo inicializar la base de datos SQLite")?;
+    info!("base de datos SQLite lista");
+
     info!("DISCORD_TOKEN detectado (valor oculto); conectando a Discord");
-    britannia_ai::bot::run(settings, token, ai)
+    britannia_ai::bot::run(settings, token, ai, db)
         .await
         .context("no se pudo ejecutar el bot de Discord")?;
 

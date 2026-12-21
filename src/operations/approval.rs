@@ -26,9 +26,7 @@ pub enum ApprovalOutcome {
     /// El plan ya fue aprobado o no está en estado pendiente.
     AlreadyProcessed,
     /// El plan no es válido: no se puede aprobar.
-    Invalid {
-        report: ValidationReport,
-    },
+    Invalid { report: ValidationReport },
 }
 
 /// Resultado de confirmar operaciones destructivas o masivas.
@@ -107,7 +105,12 @@ impl ApprovalFlow {
         let destructive: Vec<&str> = plan
             .operations
             .iter()
-            .filter(|op| matches!(op.r#type, crate::operations::plan::OperationType::DeleteChannel { .. }))
+            .filter(|op| {
+                matches!(
+                    op.r#type,
+                    crate::operations::plan::OperationType::DeleteChannel { .. }
+                )
+            })
             .map(|op| op.id.as_str())
             .collect();
 
@@ -147,14 +150,19 @@ impl ApprovalFlow {
                 let pending_destructive: Vec<&str> = plan
                     .operations
                     .iter()
-                    .filter(|op| matches!(op.r#type, crate::operations::plan::OperationType::DeleteChannel { .. }))
+                    .filter(|op| {
+                        matches!(
+                            op.r#type,
+                            crate::operations::plan::OperationType::DeleteChannel { .. }
+                        )
+                    })
                     .map(|op| op.id.as_str())
                     .collect();
 
                 let all_confirmed = !pending_destructive.is_empty()
                     && operation_ids
                         .iter()
-                        .all(|id| pending_destructive.iter().any(|pid| *pid == id.as_str()));
+                        .all(|id| pending_destructive.contains(&id.as_str()));
 
                 if !confirmed || !all_confirmed {
                     plan.state = PlanState::Cancelled;
@@ -179,19 +187,15 @@ impl ApprovalFlow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmationKind {
     /// Confirmar eliminaciones específicas por su ID de operación.
-    Destructive {
-        operation_ids: Vec<String>,
-    },
+    Destructive { operation_ids: Vec<String> },
     /// Confirmar un plan masivo indicando la cantidad de operaciones.
-    Mass {
-        operation_count: usize,
-    },
+    Mass { operation_count: usize },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::operations::plan::{Operation, OperationType, OperationState};
+    use crate::operations::plan::{Operation, OperationState, OperationType};
 
     fn plan() -> Plan {
         Plan::new_pending(
@@ -257,10 +261,7 @@ mod tests {
         let flow = ApprovalFlow::for_plan(100, 1);
 
         let outcome = flow.approve(&plan, 42, false, &valid_report());
-        assert!(matches!(
-            outcome,
-            ApprovalOutcome::Invalid { .. }
-        ));
+        assert!(matches!(outcome, ApprovalOutcome::Invalid { .. }));
     }
 
     #[test]
@@ -350,9 +351,7 @@ mod tests {
         let outcome = flow.confirm(
             &mut plan,
             true,
-            ConfirmationKind::Mass {
-                operation_count: 1,
-            },
+            ConfirmationKind::Mass { operation_count: 1 },
         );
         assert_eq!(outcome, ConfirmationOutcome::NotApplicable);
     }

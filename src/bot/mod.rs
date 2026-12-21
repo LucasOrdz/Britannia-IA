@@ -10,6 +10,7 @@ use std::time::Instant;
 use anyhow::Context as _;
 use poise::serenity_prelude as serenity;
 use serenity::{ClientBuilder, CreateAllowedMentions, GatewayIntents, GuildId};
+use sqlx::SqlitePool;
 use tracing::{info, warn};
 
 use crate::ai::LlmProvider;
@@ -27,6 +28,8 @@ pub struct BotData {
     pub started_at: Instant,
     /// Proveedor de IA listo para usarse en fases posteriores.
     pub ai: Option<Arc<dyn LlmProvider>>,
+    /// Pool de SQLite donde se persisten los planes por servidor.
+    pub db: SqlitePool,
 }
 
 /// Conecta el bot a Discord usando únicamente el intent `GUILDS`.
@@ -38,12 +41,18 @@ pub async fn run(
     settings: Settings,
     token: &str,
     ai: Option<Arc<dyn LlmProvider>>,
+    db: SqlitePool,
 ) -> anyhow::Result<()> {
     let guild_id = settings.discord.guild_id;
     let intents = GatewayIntents::GUILDS;
 
     let options = poise::FrameworkOptions {
-        commands: vec![commands::status(), commands::analyze(), commands::organize()],
+        commands: vec![
+            commands::status(),
+            commands::analyze(),
+            commands::organize(),
+            commands::plan(),
+        ],
         on_error: |error| Box::pin(events::on_error(error)),
         // Los mensajes del bot nunca deben mencionar a @everyone, roles ni usuarios.
         allowed_mentions: Some(
@@ -94,6 +103,7 @@ pub async fn run(
                     settings,
                     started_at: Instant::now(),
                     ai,
+                    db,
                 })
             })
         })
