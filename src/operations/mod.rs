@@ -9,11 +9,15 @@ pub mod approval;
 pub mod executor;
 pub mod plan;
 pub mod validation;
+pub mod verification;
 
-pub use approval::ApprovalFlow;
-pub use executor::{ExecutionOutcome, ExecutionResult, Executor};
+pub use approval::{ApprovalFlow, ApprovalOutcome, ConfirmationKind, ConfirmationOutcome};
+pub use executor::{
+    DiscordOperator, ExecutionOutcome, ExecutionResult, Executor, SerenityOperator,
+};
 pub use plan::{Operation, OperationState, OperationType, Plan, PlanState, PlanSummary};
 pub use validation::{
     BotAuthority, RoleTarget, ValidationError, ValidationReport, validate_plan,
     validate_plan_with_authority,
 };
+pub use verification::{VerificationDifference, VerificationReport, verify_execution};

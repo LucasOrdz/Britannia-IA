@@ -127,6 +127,65 @@ pub async fn save_plan(
     Ok(())
 }
 
+/// Guarda el progreso de un plan ya existente (estado, operaciones y errores)
+/// sin crear filas nuevas ni cambiar su autor.
+///
+/// Devuelve `Ok(false)` si el plan no existe o cambió de versión.
+pub async fn save_plan_progress(pool: &SqlitePool, plan: &Plan) -> Result<bool, DatabaseError> {
+    let plan_json = serde_json::to_string(plan)?;
+    let guild_id = discord_id_to_i64(plan.guild_id);
+    let version = i64::from(plan.version);
+
+    let mut transaction = pool.begin().await?;
+
+    let updated = sqlx::query(
+        "UPDATE plans
+         SET state = ?, plan_json = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE guild_id = ? AND id = ? AND version = ?",
+    )
+    .bind(plan.state.as_str())
+    .bind(&plan_json)
+    .bind(guild_id)
+    .bind(&plan.id)
+    .bind(version)
+    .execute(&mut *transaction)
+    .await?;
+
+    if updated.rows_affected() == 0 {
+        return Ok(false);
+    }
+
+    sqlx::query("DELETE FROM plan_operations WHERE guild_id = ? AND plan_id = ?")
+        .bind(guild_id)
+        .bind(&plan.id)
+        .execute(&mut *transaction)
+        .await?;
+
+    for (position, operation) in plan.operations.iter().enumerate() {
+        let depends_on_json = serde_json::to_string(&operation.depends_on)?;
+        sqlx::query(
+            "INSERT INTO plan_operations
+                 (guild_id, plan_id, operation_id, position, operation_type, state,
+                  reason, depends_on_json, last_error)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(guild_id)
+        .bind(&plan.id)
+        .bind(&operation.id)
+        .bind(position as i64)
+        .bind(operation_type_key(&operation.r#type))
+        .bind(operation.state.as_str())
+        .bind(&operation.reason)
+        .bind(&depends_on_json)
+        .bind(&operation.last_error)
+        .execute(&mut *transaction)
+        .await?;
+    }
+
+    transaction.commit().await?;
+    Ok(true)
+}
+
 /// Busca un plan por servidor e identificador. Devuelve `None` si no existe.
 pub async fn get_plan(
     pool: &SqlitePool,
@@ -150,7 +209,7 @@ pub async fn get_plan(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanTransitionOutcome {
     /// El estado se actualizó y el plan devuelto ya refleja el nuevo estado.
-    Updated(StoredPlan),
+    Updated(Box<StoredPlan>),
     /// El plan no existe en el servidor indicado.
     NotFound,
     /// La versión indicada no coincide con la guardada (plan desactualizado).
@@ -234,7 +293,7 @@ pub async fn transition_plan_state(
     let updated = row_to_stored_plan(&updated_row)?;
 
     transaction.commit().await?;
-    Ok(PlanTransitionOutcome::Updated(updated))
+    Ok(PlanTransitionOutcome::Updated(Box::new(updated)))
 }
 
 /// Lista los últimos planes de un servidor (más recientes primero).
@@ -598,6 +657,35 @@ mod tests {
             cancelled,
             PlanTransitionOutcome::Updated(stored) if stored.state == PlanState::Cancelled
         ));
+    }
+
+    #[tokio::test]
+    async fn saving_progress_updates_state_and_operations_of_existing_plan() {
+        let pool = memory_pool().await;
+        let mut plan = sample_plan(100, "plan-1");
+        save_plan(&pool, &plan, 42).await.expect("guardar plan");
+
+        plan.state = PlanState::Executing;
+        plan.operations[0].state = OperationState::Done;
+        assert!(save_plan_progress(&pool, &plan).await.expect("progreso"));
+
+        plan.state = PlanState::Completed;
+        plan.operations[1].state = OperationState::Skipped;
+        plan.operations[1].last_error = Some("dependencia fallida".to_string());
+        assert!(save_plan_progress(&pool, &plan).await.expect("resultado"));
+
+        let stored = get_plan(&pool, 100, "plan-1")
+            .await
+            .expect("consultar")
+            .expect("plan existente");
+        assert_eq!(stored.state, PlanState::Completed);
+        assert_eq!(stored.created_by, 42);
+        assert_eq!(stored.plan.operations[0].state, OperationState::Done);
+        assert_eq!(stored.plan.operations[1].state, OperationState::Skipped);
+
+        let mut missing = sample_plan(100, "no-existe");
+        missing.state = PlanState::Failed;
+        assert!(!save_plan_progress(&pool, &missing).await.expect("ausente"));
     }
 
     #[test]

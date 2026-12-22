@@ -36,6 +36,9 @@ pub enum ConfirmationOutcome {
     Confirmed,
     /// La confirmación fue rechazada: el plan queda cancelado.
     Rejected,
+    /// Las eliminaciones se confirmaron, pero el plan también es masivo y
+    /// necesita una segunda confirmación con el número exacto de recursos.
+    RequiresMassConfirmation { operation_count: usize },
     /// El plan no requiere esta confirmación o ya fue procesado.
     NotApplicable,
 }
@@ -160,6 +163,11 @@ impl ApprovalFlow {
                     .collect();
 
                 let all_confirmed = !pending_destructive.is_empty()
+                    && pending_destructive.iter().all(|id| {
+                        operation_ids
+                            .iter()
+                            .any(|provided| provided.as_str() == *id)
+                    })
                     && operation_ids
                         .iter()
                         .all(|id| pending_destructive.contains(&id.as_str()));
@@ -167,6 +175,14 @@ impl ApprovalFlow {
                 if !confirmed || !all_confirmed {
                     plan.state = PlanState::Cancelled;
                     return ConfirmationOutcome::Rejected;
+                }
+
+                // Si además es masivo, se exige una segunda confirmación con
+                // el número exacto de recursos afectados.
+                if plan.summary.mass_operations {
+                    return ConfirmationOutcome::RequiresMassConfirmation {
+                        operation_count: plan.summary.total_operations,
+                    };
                 }
             }
             ConfirmationKind::Mass { operation_count } => {
@@ -336,6 +352,146 @@ mod tests {
             true,
             ConfirmationKind::Destructive {
                 operation_ids: vec!["no-existe".to_string()],
+            },
+        );
+        assert_eq!(outcome, ConfirmationOutcome::Rejected);
+        assert_eq!(plan.state, PlanState::Cancelled);
+    }
+
+    fn mass_destructive_plan() -> Plan {
+        let operations = vec![
+            Operation {
+                id: "op-del-1".to_string(),
+                r#type: OperationType::DeleteChannel { channel_id: 5 },
+                reason: "canal obsoleto".to_string(),
+                depends_on: Vec::new(),
+                state: OperationState::Pending,
+                last_error: None,
+            },
+            Operation {
+                id: "op-del-2".to_string(),
+                r#type: OperationType::DeleteChannel { channel_id: 6 },
+                reason: "canal duplicado".to_string(),
+                depends_on: Vec::new(),
+                state: OperationState::Pending,
+                last_error: None,
+            },
+            Operation {
+                id: "op-del-3".to_string(),
+                r#type: OperationType::DeleteChannel { channel_id: 7 },
+                reason: "canal vacío".to_string(),
+                depends_on: Vec::new(),
+                state: OperationState::Pending,
+                last_error: None,
+            },
+        ];
+        Plan::new_pending("plan-mass".to_string(), 100, 1, operations)
+    }
+
+    #[test]
+    fn destructive_plan_without_extra_confirmation_is_not_approved() {
+        let plan = destructive_plan();
+        let flow = ApprovalFlow::for_plan(100, 1);
+
+        let outcome = flow.approve(&plan, 42, true, &valid_report());
+        assert_eq!(
+            outcome,
+            ApprovalOutcome::RequiresDestructiveConfirmation {
+                destructive_operation_ids: vec!["op-del".to_string()]
+            }
+        );
+        assert_eq!(plan.state, PlanState::Pending);
+    }
+
+    #[test]
+    fn mass_plan_requires_exact_confirmation_count() {
+        let mut plan = mass_destructive_plan();
+        let flow = ApprovalFlow::for_plan(100, 1);
+
+        let outcome = flow.confirm(
+            &mut plan,
+            true,
+            ConfirmationKind::Mass { operation_count: 2 },
+        );
+        assert_eq!(outcome, ConfirmationOutcome::Rejected);
+        assert_eq!(plan.state, PlanState::Cancelled);
+
+        let mut plan = mass_destructive_plan();
+        let outcome = flow.confirm(
+            &mut plan,
+            true,
+            ConfirmationKind::Mass { operation_count: 3 },
+        );
+        assert_eq!(outcome, ConfirmationOutcome::Confirmed);
+        assert_eq!(plan.state, PlanState::Approved);
+    }
+
+    #[test]
+    fn non_destructive_mass_plan_requires_mass_confirmation() {
+        let operations = (0..6)
+            .map(|i| Operation {
+                id: format!("op-{i}"),
+                r#type: OperationType::CreateCategory {
+                    name: format!("Cat {i}"),
+                    position: None,
+                },
+                reason: "prueba".to_string(),
+                depends_on: Vec::new(),
+                state: OperationState::Pending,
+                last_error: None,
+            })
+            .collect();
+        let plan = Plan::new_pending("plan-mass".to_string(), 100, 1, operations);
+        let flow = ApprovalFlow::for_plan(100, 1);
+
+        let outcome = flow.approve(&plan, 42, true, &valid_report());
+        assert!(matches!(
+            outcome,
+            ApprovalOutcome::RequiresMassConfirmation { operation_count: 6 }
+        ));
+    }
+
+    #[test]
+    fn mass_destructive_plan_needs_two_confirmations() {
+        let mut plan = mass_destructive_plan();
+        let flow = ApprovalFlow::for_plan(100, 1);
+
+        let outcome = flow.confirm(
+            &mut plan,
+            true,
+            ConfirmationKind::Destructive {
+                operation_ids: vec![
+                    "op-del-1".to_string(),
+                    "op-del-2".to_string(),
+                    "op-del-3".to_string(),
+                ],
+            },
+        );
+        assert_eq!(
+            outcome,
+            ConfirmationOutcome::RequiresMassConfirmation { operation_count: 3 }
+        );
+        assert_eq!(plan.state, PlanState::Pending);
+
+        let outcome = flow.confirm(
+            &mut plan,
+            true,
+            ConfirmationKind::Mass { operation_count: 3 },
+        );
+        assert_eq!(outcome, ConfirmationOutcome::Confirmed);
+        assert_eq!(plan.state, PlanState::Approved);
+    }
+
+    #[test]
+    fn partial_destructive_confirmation_is_rejected() {
+        let mut plan = mass_destructive_plan();
+        let flow = ApprovalFlow::for_plan(100, 1);
+
+        let outcome = flow.confirm(
+            &mut plan,
+            true,
+            ConfirmationKind::Destructive {
+                operation_ids: vec!["op-del-1".to_string()],
             },
         );
         assert_eq!(outcome, ConfirmationOutcome::Rejected);

@@ -10,8 +10,10 @@ use poise::serenity_prelude as serenity;
 use serenity::{
     ButtonStyle, Colour, ComponentInteraction, CreateActionRow, CreateButton, CreateEmbed,
     CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage,
+    EditInteractionResponse,
 };
 
+use crate::bot::execution::execute_approved_plan;
 use crate::bot::{BotData, Error};
 use crate::database::StoredPlan;
 use crate::database::repository::{self, PlanTransitionOutcome};
@@ -253,6 +255,106 @@ pub fn complete_plan_text(plan: &Plan) -> String {
     truncate_message(message, DISCORD_MESSAGE_LIMIT)
 }
 
+/// Separa los IDs de operación introducidos por el usuario en la confirmación
+/// de eliminaciones (acepta comas, punto y coma o espacios).
+pub fn parse_confirmation_ids(raw: &str) -> Vec<String> {
+    raw.split([',', ';', ' ', '\n'])
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Detalle completo de las eliminaciones de un plan: nombre, ID, tipo, motivo,
+/// riesgos y alternativas. Se muestra antes de pedir confirmación explícita.
+pub fn destructive_details_text(plan: &Plan, snapshot: &GuildSnapshot) -> String {
+    let mut message = String::new();
+    let _ = writeln!(
+        message,
+        "⚠️ **Confirmación de eliminaciones requerida** para el plan `{}`",
+        plan.id.replace('`', "'")
+    );
+    message.push_str(
+        "Las eliminaciones son irreversibles: Discord no permite recuperar el canal ni su historial, y `/restore` no restaura eliminaciones.\n",
+    );
+
+    for operation in &plan.operations {
+        let OperationType::DeleteChannel { channel_id } = operation.r#type else {
+            continue;
+        };
+        let channel = snapshot
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id);
+        let name = channel
+            .map(|channel| channel.name.replace('`', "'"))
+            .unwrap_or_else(|| "(no encontrado en la caché)".to_string());
+        let kind = channel
+            .map(|channel| channel.kind.label())
+            .unwrap_or("desconocido");
+        let _ = writeln!(
+            message,
+            "\n- Operación `{}` — **{name}** · ID `{channel_id}` · tipo: {kind}\n  Motivo: {}\n  Riesgos: se elimina el recurso y su historial/configuración de forma permanente.",
+            operation.id.replace('`', "'"),
+            operation.reason.replace('`', "'")
+        );
+        let alternative = match channel {
+            Some(channel) if channel.kind == crate::discord::channels::ChannelKind::Category => {
+                "revisa los canales que contiene y considera renombrarla o conservarla si sigue en uso."
+            }
+            Some(channel) if channel.last_message_id.is_none() => {
+                "el canal no registra mensajes; si solo sobra, considera moverlo o renombrarlo antes de eliminarlo."
+            }
+            Some(_) => {
+                "considera archivar/mover el canal o fusionar su contenido en otro antes de eliminarlo."
+            }
+            None => "comprueba que el canal siga existiendo antes de confirmar la eliminación.",
+        };
+        let _ = writeln!(message, "  Alternativas: {alternative}");
+    }
+
+    let ids = plan
+        .operations
+        .iter()
+        .filter_map(|operation| match operation.r#type {
+            OperationType::DeleteChannel { .. } => Some(operation.id.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let _ = writeln!(
+        message,
+        "\nPara confirmar, usa `/approve id:{} confirmar_eliminacion:{}`{}",
+        plan.id.replace('`', "'"),
+        ids,
+        if plan.summary.mass_operations {
+            format!(
+                " y además `confirmar_masivo:{}`.",
+                plan.summary.total_operations
+            )
+        } else {
+            ".".to_string()
+        }
+    );
+    truncate_message(message, DISCORD_MESSAGE_LIMIT)
+}
+
+/// Texto de la confirmación masiva: exige el número exacto de recursos
+/// afectados antes de aprobar un plan masivo.
+pub fn mass_confirmation_text(plan: &Plan) -> String {
+    format!(
+        "⚠️ **Confirmación masiva requerida** para el plan `{}`\n\
+         Este plan es masivo y afecta a **{} recursos/operaciones** ({} eliminaciones).\n\
+         Para confirmar explícitamente, usa `/approve id:{} confirmar_masivo:{}` \
+         con el número exacto de recursos afectados. Si el número no coincide, el plan se rechazará y quedará cancelado.",
+        plan.id.replace('`', "'"),
+        plan.summary.total_operations,
+        plan.summary.deletions,
+        plan.id.replace('`', "'"),
+        plan.summary.total_operations
+    )
+}
+
 fn operation_type_label(operation_type: &OperationType) -> &'static str {
     match operation_type {
         OperationType::CreateCategory { .. } => "crear categoría",
@@ -263,7 +365,7 @@ fn operation_type_label(operation_type: &OperationType) -> &'static str {
     }
 }
 
-fn truncate_message(mut message: String, max_chars: usize) -> String {
+pub(crate) fn truncate_message(mut message: String, max_chars: usize) -> String {
     if message.chars().count() <= max_chars {
         return message;
     }
@@ -494,39 +596,33 @@ pub async fn handle_component(
 
             match flow.approve(&stored.plan, user_id, is_authorized, &validation) {
                 ApprovalOutcome::Approved => {
-                    transition_and_respond(
+                    approve_and_execute_component(
                         component,
                         serenity_ctx,
                         &data.db,
                         &stored,
-                        &[PlanState::Pending],
-                        PlanState::Approved,
-                        format!("Plan aprobado por el usuario {user_id}."),
+                        user_id,
                     )
                     .await
                 }
-                ApprovalOutcome::RequiresDestructiveConfirmation {
-                    destructive_operation_ids,
-                } => {
+                ApprovalOutcome::RequiresDestructiveConfirmation { .. } => {
+                    let mut detail = destructive_details_text(&stored.plan, &snapshot);
+                    if stored.plan.summary.mass_operations {
+                        detail.push_str("\n\n");
+                        detail.push_str(&mass_confirmation_text(&stored.plan));
+                    }
                     respond_ephemeral(
                         component,
                         serenity_ctx,
-                        format!(
-                            "Este plan incluye eliminaciones y requiere confirmación adicional específica (operaciones: {}). \
-                             Esa confirmación llegará en la próxima pasada; el plan sigue pendiente.",
-                            destructive_operation_ids.join(", ")
-                        ),
+                        truncate_message(detail, DISCORD_MESSAGE_LIMIT),
                     )
                     .await
                 }
-                ApprovalOutcome::RequiresMassConfirmation { operation_count } => {
+                ApprovalOutcome::RequiresMassConfirmation { .. } => {
                     respond_ephemeral(
                         component,
                         serenity_ctx,
-                        format!(
-                            "Este plan es masivo ({operation_count} operaciones) y requiere confirmación adicional. \
-                             Esa confirmación llegará en la próxima pasada; el plan sigue pendiente."
-                        ),
+                        mass_confirmation_text(&stored.plan),
                     )
                     .await
                 }
@@ -575,6 +671,86 @@ pub async fn handle_component(
                 &[PlanState::Pending, PlanState::Approved],
                 PlanState::Cancelled,
                 "Plan cancelado: no se ejecutará.".to_string(),
+            )
+            .await
+        }
+    }
+}
+
+async fn approve_and_execute_component(
+    component: &ComponentInteraction,
+    serenity_ctx: &serenity::Context,
+    db: &sqlx::SqlitePool,
+    stored: &StoredPlan,
+    user_id: u64,
+) -> Result<(), Error> {
+    let transition = repository::transition_plan_state(
+        db,
+        stored.guild_id,
+        &stored.id,
+        stored.version,
+        &[PlanState::Pending],
+        PlanState::Approved,
+    )
+    .await;
+
+    match transition {
+        Ok(PlanTransitionOutcome::Updated(updated)) => {
+            component.defer(serenity_ctx).await?;
+            let response = match execute_approved_plan(serenity_ctx, db, &updated).await {
+                Ok(report) => EditInteractionResponse::new()
+                    .content(truncate_message(
+                        format!(
+                            "Plan aprobado por el usuario {user_id} y ejecutado.\n{}",
+                            report.to_discord_message()
+                        ),
+                        DISCORD_MESSAGE_LIMIT,
+                    ))
+                    .embed(plan_summary_embed(&report.plan))
+                    .components(plan_action_components(&report.plan)),
+                Err(error) => EditInteractionResponse::new().content(format!(
+                    "Plan aprobado, pero no se pudo completar la ejecución: {error}"
+                )),
+            };
+            component.edit_response(serenity_ctx, response).await?;
+            Ok(())
+        }
+        Ok(PlanTransitionOutcome::NotFound) => {
+            respond_ephemeral(
+                component,
+                serenity_ctx,
+                ButtonDenial::PlanNotFound.message(),
+            )
+            .await
+        }
+        Ok(PlanTransitionOutcome::VersionMismatch { current_version }) => {
+            respond_ephemeral(
+                component,
+                serenity_ctx,
+                ButtonDenial::VersionMismatch {
+                    expected: stored.version,
+                    actual: current_version,
+                }
+                .message(),
+            )
+            .await
+        }
+        Ok(PlanTransitionOutcome::NotAllowed { current_state }) => {
+            respond_ephemeral(
+                component,
+                serenity_ctx,
+                ButtonDenial::AlreadyProcessed {
+                    state: current_state,
+                }
+                .message(),
+            )
+            .await
+        }
+        Err(error) => {
+            respond_ephemeral(
+                component,
+                serenity_ctx,
+                format!("No se pudo guardar el estado aprobado en SQLite: {error}"),
             )
             .await
         }
@@ -923,6 +1099,64 @@ mod tests {
         let text = complete_plan_text(&plan);
         assert!(text.chars().count() <= DISCORD_MESSAGE_LIMIT);
         assert!(text.contains("truncado"));
+    }
+
+    #[test]
+    fn destructive_details_include_resource_reason_risks_and_alternatives() {
+        let plan = full_plan(PlanState::Pending);
+        let mut snapshot = crate::discord::guild::GuildSnapshot {
+            id: 100,
+            name: "Prueba".to_string(),
+            owner_id: 1,
+            role_count: 1,
+            channels: Vec::new(),
+        };
+        snapshot
+            .channels
+            .push(crate::discord::channels::ChannelInfo {
+                id: 12,
+                name: "canal-viejo".to_string(),
+                kind: crate::discord::channels::ChannelKind::Text,
+                position: 0,
+                parent_id: None,
+                topic: None,
+                nsfw: false,
+                user_limit: None,
+                last_message_id: None,
+                permission_overwrites: Vec::new(),
+            });
+
+        let detail = destructive_details_text(&plan, &snapshot);
+        assert!(detail.contains("canal-viejo"));
+        assert!(detail.contains("12"));
+        assert!(detail.contains("texto"));
+        assert!(detail.contains("motivo"));
+        assert!(detail.contains("Riesgos"));
+        assert!(detail.contains("Alternativas"));
+        assert!(detail.contains("confirmar_eliminacion:op-5"));
+
+        assert_eq!(
+            parse_confirmation_ids(" op-5, op-6 ;op-7 "),
+            vec!["op-5".to_string(), "op-6".to_string(), "op-7".to_string()]
+        );
+    }
+
+    #[test]
+    fn mass_confirmation_text_shows_exact_count() {
+        let mut plan = full_plan(PlanState::Pending);
+        plan.operations.extend((0..2).map(|i| {
+            op(
+                &format!("op-extra-{i}"),
+                OperationType::CreateCategory {
+                    name: format!("Extra {i}"),
+                    position: None,
+                },
+            )
+        }));
+        plan.summary = PlanSummary::from_operations(&plan.operations);
+        let text = mass_confirmation_text(&plan);
+        assert!(text.contains("7"));
+        assert!(text.contains("confirmar_masivo:7"));
     }
 
     #[test]

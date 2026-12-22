@@ -5,6 +5,13 @@
 //! constancia de cada resultado. Nunca deja el servidor a medio modificar
 //! sin registrar qué se hizo y qué falló.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use poise::serenity_prelude as serenity;
+use serenity::builder::{CreateChannel, EditChannel};
+use serenity::{ChannelId, ChannelType, GuildId};
+
 use crate::discord::channels::ChannelKind;
 use crate::operations::plan::{Operation, OperationState, OperationType, Plan, PlanState};
 
@@ -14,6 +21,8 @@ pub struct ExecutionOutcome {
     pub operation_id: String,
     pub state: OperationState,
     pub error: Option<String>,
+    /// ID creado por Discord cuando la operación crea una categoría o canal.
+    pub created_id: Option<u64>,
 }
 
 /// Resultado completo de ejecutar un plan.
@@ -22,6 +31,9 @@ pub struct ExecutionResult {
     pub plan_id: String,
     pub final_plan_state: PlanState,
     pub outcomes: Vec<ExecutionOutcome>,
+    /// IDs de recursos creados, indexados por ID de operación. Se usan en la
+    /// verificación posterior para comparar lo real con lo esperado.
+    pub created_ids: BTreeMap<String, u64>,
 }
 
 impl ExecutionResult {
@@ -101,6 +113,141 @@ pub trait DiscordOperator: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>>;
 }
 
+/// Operador real de Discord implementado con la API HTTP de `serenity`.
+///
+/// Las llamadas usan el token del bot que ya gestiona `serenity::Context`;
+/// nunca se registran tokens ni cabeceras.
+#[derive(Debug, Clone)]
+pub struct SerenityOperator {
+    http: Arc<serenity::http::Http>,
+}
+
+impl SerenityOperator {
+    pub fn new(http: Arc<serenity::http::Http>) -> Self {
+        Self { http }
+    }
+}
+
+fn serenity_error(error: serenity::Error) -> String {
+    format!("error de Discord: {error}")
+}
+
+fn to_channel_type(kind: ChannelKind) -> ChannelType {
+    match kind {
+        ChannelKind::Text => ChannelType::Text,
+        ChannelKind::News => ChannelType::News,
+        ChannelKind::Voice => ChannelType::Voice,
+        ChannelKind::Stage => ChannelType::Stage,
+        ChannelKind::Forum => ChannelType::Forum,
+        ChannelKind::Category => ChannelType::Category,
+        ChannelKind::Thread => ChannelType::PublicThread,
+        ChannelKind::Other => ChannelType::Text,
+    }
+}
+
+impl DiscordOperator for SerenityOperator {
+    fn create_category(
+        &self,
+        guild_id: u64,
+        name: &str,
+        position: Option<u16>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, String>> + Send + '_>> {
+        let http = self.http.clone();
+        let name = name.to_string();
+        Box::pin(async move {
+            let mut builder = CreateChannel::new(name).kind(ChannelType::Category);
+            if let Some(position) = position {
+                builder = builder.position(position);
+            }
+            let channel = http
+                .create_channel(GuildId::new(guild_id), &builder, Some("Britannia AI"))
+                .await
+                .map_err(serenity_error)?;
+            Ok(channel.id.get())
+        })
+    }
+
+    fn create_channel(
+        &self,
+        guild_id: u64,
+        name: &str,
+        kind: ChannelKind,
+        parent_id: Option<u64>,
+        position: Option<u16>,
+        topic: Option<String>,
+        nsfw: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, String>> + Send + '_>> {
+        let http = self.http.clone();
+        let name = name.to_string();
+        Box::pin(async move {
+            let mut builder = CreateChannel::new(name).kind(to_channel_type(kind));
+            if let Some(parent_id) = parent_id {
+                builder = builder.category(ChannelId::new(parent_id));
+            }
+            if let Some(position) = position {
+                builder = builder.position(position);
+            }
+            if let Some(topic) = topic {
+                builder = builder.topic(topic);
+            }
+            builder = builder.nsfw(nsfw);
+            let channel = http
+                .create_channel(GuildId::new(guild_id), &builder, Some("Britannia AI"))
+                .await
+                .map_err(serenity_error)?;
+            Ok(channel.id.get())
+        })
+    }
+
+    fn rename_channel(
+        &self,
+        channel_id: u64,
+        new_name: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
+        let http = self.http.clone();
+        let new_name = new_name.to_string();
+        Box::pin(async move {
+            let builder = EditChannel::new().name(new_name);
+            http.edit_channel(ChannelId::new(channel_id), &builder, Some("Britannia AI"))
+                .await
+                .map_err(serenity_error)?;
+            Ok(())
+        })
+    }
+
+    fn move_channel(
+        &self,
+        channel_id: u64,
+        new_parent_id: Option<u64>,
+        new_position: Option<u16>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
+        let http = self.http.clone();
+        Box::pin(async move {
+            let mut builder = EditChannel::new().category(new_parent_id.map(ChannelId::new));
+            if let Some(position) = new_position {
+                builder = builder.position(position);
+            }
+            http.edit_channel(ChannelId::new(channel_id), &builder, Some("Britannia AI"))
+                .await
+                .map_err(serenity_error)?;
+            Ok(())
+        })
+    }
+
+    fn delete_channel(
+        &self,
+        channel_id: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
+        let http = self.http.clone();
+        Box::pin(async move {
+            http.delete_channel(ChannelId::new(channel_id), Some("Britannia AI"))
+                .await
+                .map_err(serenity_error)?;
+            Ok(())
+        })
+    }
+}
+
 /// Ejecutor de planes.
 #[derive(Debug, Clone)]
 pub struct Executor {
@@ -127,11 +274,12 @@ impl Executor {
         guild_id: u64,
         plan: &mut Plan,
     ) -> ExecutionResult {
-        if plan.state != PlanState::Approved {
+        if !matches!(plan.state, PlanState::Approved | PlanState::Executing) {
             return ExecutionResult {
                 plan_id: plan.id.clone(),
                 final_plan_state: plan.state,
                 outcomes: Vec::new(),
+                created_ids: BTreeMap::new(),
             };
         }
 
@@ -139,6 +287,7 @@ impl Executor {
         let mut outcomes: Vec<ExecutionOutcome> = Vec::new();
         let mut done_ids: Vec<String> = Vec::new();
         let mut failed_ids: Vec<String> = Vec::new();
+        let mut created_ids: BTreeMap<String, u64> = BTreeMap::new();
 
         // Ejecutar en rondas hasta que no queden operaciones por hacer.
         loop {
@@ -174,6 +323,7 @@ impl Executor {
                         operation_id: op_id.clone(),
                         state: OperationState::Skipped,
                         error: Some("dependencia fallida".to_string()),
+                        created_id: None,
                     });
                     if let Some(op) = plan.operations.iter_mut().find(|op| op.id == op_id) {
                         op.state = OperationState::Skipped;
@@ -188,6 +338,9 @@ impl Executor {
                 match result.state {
                     OperationState::Done => {
                         done_ids.push(op_id.clone());
+                        if let Some(created_id) = result.created_id {
+                            created_ids.insert(op_id.clone(), created_id);
+                        }
                     }
                     OperationState::Failed => {
                         failed_ids.push(op_id.clone());
@@ -223,6 +376,7 @@ impl Executor {
             plan_id: plan.id.clone(),
             final_plan_state: plan.state,
             outcomes,
+            created_ids,
         }
     }
 
@@ -239,13 +393,14 @@ impl Executor {
         // Marcar como en ejecución.
         let mut last_error: Option<String> = None;
         let mut state = OperationState::Failed;
+        let mut created_id: Option<u64> = None;
 
         for attempt in 1..=self.max_retries {
-            let result = match &operation.r#type {
+            let result: Result<Option<u64>, String> = match &operation.r#type {
                 OperationType::CreateCategory { name, position } => operator
                     .create_category(guild_id, name, *position)
                     .await
-                    .map(|_| ()),
+                    .map(Some),
                 OperationType::CreateChannel {
                     name,
                     kind,
@@ -264,29 +419,32 @@ impl Executor {
                         *nsfw,
                     )
                     .await
-                    .map(|_| ()),
+                    .map(Some),
                 OperationType::RenameChannel {
                     channel_id,
                     new_name,
-                } => operator.rename_channel(*channel_id, new_name).await,
+                } => operator
+                    .rename_channel(*channel_id, new_name)
+                    .await
+                    .map(|_| None),
                 OperationType::MoveChannel {
                     channel_id,
                     new_parent_id,
                     new_position,
-                } => {
-                    operator
-                        .move_channel(*channel_id, *new_parent_id, *new_position)
-                        .await
-                }
+                } => operator
+                    .move_channel(*channel_id, *new_parent_id, *new_position)
+                    .await
+                    .map(|_| None),
                 OperationType::DeleteChannel { channel_id } => {
-                    operator.delete_channel(*channel_id).await
+                    operator.delete_channel(*channel_id).await.map(|_| None)
                 }
             };
 
             match result {
-                Ok(()) => {
+                Ok(created) => {
                     state = OperationState::Done;
                     last_error = None;
+                    created_id = created;
                     break;
                 }
                 Err(error) => {
@@ -305,6 +463,7 @@ impl Executor {
             operation_id: op_id,
             state,
             error: last_error,
+            created_id,
         }
     }
 }
@@ -519,6 +678,8 @@ mod tests {
 
         assert_eq!(result.final_plan_state, PlanState::Completed);
         assert_eq!(result.succeeded_count(), 2);
+        assert_eq!(result.created_ids.get("op-1"), Some(&999));
+        assert_eq!(result.created_ids.get("op-2"), Some(&998));
         let calls = operator.calls();
         // op-1 (crear categoría) debe ejecutarse antes que op-2.
         let pos1 = calls.iter().position(|c| c.contains("create_category"));
