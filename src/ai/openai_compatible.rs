@@ -1,8 +1,9 @@
 //! Cliente para proveedores compatibles con la API de chat de OpenAI.
 //!
-//! OpenRouter y NVIDIA NIM hablan el mismo protocolo (`/chat/completions`),
-//! así que comparten esta implementación. El modelo y los respaldos siempre
-//! vienen de la configuración; aquí no hay nombres de modelos fijos.
+//! OpenRouter, NVIDIA NIM y el endpoint compatible con OpenAI de Gemini hablan
+//! el mismo protocolo (`/chat/completions`), así que comparten esta
+//! implementación. El modelo y los respaldos siempre vienen de la
+//! configuración; aquí no hay nombres de modelos fijos.
 
 use std::fmt;
 use std::time::Duration;

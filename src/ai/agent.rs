@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::ai::{ChatMessage, JsonCompletion, JsonRequester, LlmProvider};
+use crate::ai::{ChatMessage, JsonCompletion, JsonError, JsonRequester, LlmProvider};
 use crate::discord::channels::ChannelKind;
 use crate::operations::plan::{Operation, OperationId, OperationType, Plan, PlanId};
 use crate::organization::analyzer::ServerAnalysis;
@@ -134,9 +134,12 @@ impl<'a> PlannerAgent<'a> {
             .requester
             .complete(&messages)
             .await
-            .map_err(|error| AgentError::InvalidPlan {
-                attempts: 2,
-                reason: error.to_string(),
+            .map_err(|error| match error {
+                JsonError::Provider(provider_error) => AgentError::Provider(provider_error),
+                other => AgentError::InvalidPlan {
+                    attempts: 2,
+                    reason: other.to_string(),
+                },
             })?;
 
         let operations = completion.value;

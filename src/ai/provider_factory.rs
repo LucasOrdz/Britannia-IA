@@ -13,11 +13,12 @@ use crate::config::{
 use super::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use super::provider::{LlmProvider, ProviderError};
 
-/// Proveedores implementados en la Fase 3.
-pub const SUPPORTED_PROVIDERS: [&str; 2] = ["openrouter", "nvidia"];
+/// Proveedores soportados. Gemini usa su endpoint compatible con OpenAI.
+pub const SUPPORTED_PROVIDERS: [&str; 3] = ["openrouter", "nvidia", "gemini"];
 
 const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const NVIDIA_BASE_URL: &str = "https://integrate.api.nvidia.com/v1";
+const GEMINI_OPENAI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 
 /// Crea el proveedor configurado en `[ai]`.
 ///
@@ -42,13 +43,12 @@ pub fn build_provider(
                 .ok_or_else(|| missing_api_key("nvidia", NVIDIA_API_KEY_ENV))?;
             build_openai_compatible("nvidia", NVIDIA_BASE_URL, api_key, settings)
         }
-        "gemini" => Err(ProviderError::UnsupportedProvider {
-            provider: "gemini".to_string(),
-            details: format!(
-                "Gemini usa una API nativa y se implementará en la Fase 11; por ahora usa \
-                 'openrouter' o 'nvidia' (la clave esperada es {GEMINI_API_KEY_ENV})."
-            ),
-        }),
+        "gemini" => {
+            let api_key = secrets
+                .gemini_api_key()
+                .ok_or_else(|| missing_api_key("gemini", GEMINI_API_KEY_ENV))?;
+            build_openai_compatible("gemini", GEMINI_OPENAI_BASE_URL, api_key, settings)
+        }
         other => Err(ProviderError::UnsupportedProvider {
             provider: other.to_string(),
             details: format!(
@@ -186,14 +186,35 @@ mod tests {
     }
 
     #[test]
-    fn gemini_is_reported_as_not_implemented_yet() {
+    fn builds_gemini_with_its_own_key() {
         let secrets = secrets(&[(GEMINI_API_KEY_ENV, "gemini-test")]);
 
-        let error = build_provider(&settings("gemini", "gemini-2.0-flash", &[]), &secrets)
-            .expect_err("no soportado en Fase 3");
+        let provider = build_provider(
+            &settings(
+                "gemini",
+                "gemini-3.5-flash-lite",
+                &["gemini-flash-lite-latest"],
+            ),
+            &secrets,
+        )
+        .expect("construye");
 
-        assert!(matches!(error, ProviderError::UnsupportedProvider { .. }));
-        assert!(error.to_string().contains("Fase 11"));
+        assert_eq!(provider.name(), "gemini");
+        assert_eq!(
+            provider.models(),
+            &["gemini-3.5-flash-lite", "gemini-flash-lite-latest"]
+        );
+        assert!(!format!("{provider:?}").contains("gemini-test"));
+    }
+
+    #[test]
+    fn gemini_reports_the_expected_env_var_when_key_is_missing() {
+        let secrets = secrets(&[]);
+
+        let error = build_provider(&settings("gemini", "gemini-3.5-flash-lite", &[]), &secrets)
+            .expect_err("sin clave");
+
+        assert!(matches!(error, ProviderError::MissingApiKey { .. }));
         assert!(error.to_string().contains("GEMINI_API_KEY"));
     }
 
@@ -206,5 +227,6 @@ mod tests {
 
         assert!(error.to_string().contains("openrouter"));
         assert!(error.to_string().contains("nvidia"));
+        assert!(error.to_string().contains("gemini"));
     }
 }

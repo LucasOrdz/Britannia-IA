@@ -197,6 +197,12 @@ pub async fn organize(ctx: Context<'_>) -> Result<(), Error> {
 
     let agent = PlannerAgent::new(ai.as_ref(), SYSTEM_PROMPT);
 
+    // Discord solo da 3 segundos para el primer acuse de recibo; la llamada
+    // al modelo puede tardar más (timeout/reintentos), así que diferimos la
+    // respuesta antes de iniciarla. Las respuestas posteriores usan `ctx.send`,
+    // que poise convierte en un followup válido tras el defer.
+    ctx.defer_ephemeral().await?;
+
     let proposal = match agent.propose_plan(&analysis).await {
         Ok(proposal) => proposal,
         Err(error) => {

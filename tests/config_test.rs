@@ -25,9 +25,10 @@ fn default_config_loads_and_is_valid() {
 
     assert_eq!(settings.app.name, "britannia-ai");
     assert_eq!(settings.app.environment, Environment::Development);
-    assert_eq!(settings.ai.provider, "openrouter");
+    assert_eq!(settings.ai.provider, "gemini");
     assert!(!settings.ai.model.is_empty());
-    assert!(settings.ai.fallback_models.is_empty());
+    assert!(!settings.ai.fallback_models.is_empty());
+    assert!(settings.ai.model.starts_with("gemini-"));
     assert_eq!(settings.ai.max_tokens, 1024);
     assert_eq!(settings.ai.timeout_seconds, 30);
     assert!(settings.database.url.starts_with("sqlite://"));

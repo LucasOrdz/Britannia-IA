@@ -12,13 +12,24 @@ environment = "development" # development | testing | production
  guild_id = 1345154829940691055
 
 [ai]
-# Proveedor: "openrouter" o "nvidia" (API compatible con OpenAI).
-# La clave de API NO va aquí: se lee de OPENROUTER_API_KEY o NVIDIA_API_KEY.
-# "gemini" está reservado para la Fase 11 (API nativa).
-provider = "openrouter"
-model = "deepseek/deepseek-chat-v3-0324:free"
+# Proveedor: "gemini", "openrouter" o "nvidia".
+# La clave de API NO va aquí: se lee de GEMINI_API_KEY, OPENROUTER_API_KEY o NVIDIA_API_KEY.
+# Gemini usa su endpoint compatible con OpenAI (/v1beta/openai).
+provider = "gemini"
+# Modelo principal (nivel gratuito de Gemini; los modelos 2.5 ya no están
+# disponibles para cuentas nuevas).
+model = "gemini-3.5-flash-lite"
 # Modelos de respaldo, en orden, si el principal falla o alcanza el límite (429).
-fallback_models = []
+fallback_models = ["gemini-flash-lite-latest"]
+# OpenRouter desactivado temporalmente mientras se prueba Gemini:
+# provider = "openrouter"
+# model = "z-ai/glm-5.3:free"
+# fallback_models = [
+#     "google/gemma-4-31b-it:free",
+#     "nvidia/nemotron-3-ultra-550b-a55b:free",
+#     "google/gemma-4-26b-a4b-it:free",
+#     "prime-intellect/intellect-4:free",
+# ]
 max_tokens = 1024
 timeout_seconds = 30
 
