@@ -11,7 +11,7 @@ use std::str::FromStr;
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 
-use crate::operations::plan::{OperationType, Plan};
+use crate::operations::plan::{OperationType, Plan, PlanState};
 
 use super::models::StoredPlan;
 
@@ -144,6 +144,97 @@ pub async fn get_plan(
     .await?;
 
     row.as_ref().map(row_to_stored_plan).transpose()
+}
+
+/// Resultado de intentar cambiar el estado de un plan de forma atómica.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanTransitionOutcome {
+    /// El estado se actualizó y el plan devuelto ya refleja el nuevo estado.
+    Updated(StoredPlan),
+    /// El plan no existe en el servidor indicado.
+    NotFound,
+    /// La versión indicada no coincide con la guardada (plan desactualizado).
+    VersionMismatch { current_version: u32 },
+    /// El plan está en un estado desde el que no se permite la transición.
+    NotAllowed { current_state: PlanState },
+}
+
+/// Cambia el estado de un plan validando servidor, ID, versión y estado origen.
+///
+/// La comprobación y la escritura ocurren dentro de la misma transacción para
+/// evitar que dos interacciones simultáneas aprueben o cancelen el mismo plan
+/// dos veces. La columna `plan_json` se actualiza junto con `state` (y con
+/// `approved_at` cuando el nuevo estado es `Approved`).
+pub async fn transition_plan_state(
+    pool: &SqlitePool,
+    guild_id: u64,
+    plan_id: &str,
+    expected_version: u32,
+    allowed_from: &[PlanState],
+    new_state: PlanState,
+) -> Result<PlanTransitionOutcome, DatabaseError> {
+    let guild_id = discord_id_to_i64(guild_id);
+    let expected_version = i64::from(expected_version);
+    let mut transaction = pool.begin().await?;
+
+    let row = sqlx::query(
+        "SELECT id, guild_id, version, state, plan_json, created_by, created_at, updated_at
+         FROM plans
+         WHERE guild_id = ? AND id = ?",
+    )
+    .bind(guild_id)
+    .bind(plan_id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(PlanTransitionOutcome::NotFound);
+    };
+    let mut stored = row_to_stored_plan(&row)?;
+
+    if i64::from(stored.version) != expected_version {
+        return Ok(PlanTransitionOutcome::VersionMismatch {
+            current_version: stored.version,
+        });
+    }
+    if !allowed_from.contains(&stored.state) {
+        return Ok(PlanTransitionOutcome::NotAllowed {
+            current_state: stored.state,
+        });
+    }
+
+    stored.plan.state = new_state;
+    if new_state == PlanState::Approved {
+        stored.plan.approved_at = Some(std::time::SystemTime::now());
+    }
+    let plan_json = serde_json::to_string(&stored.plan)?;
+
+    sqlx::query(
+        "UPDATE plans
+         SET state = ?, plan_json = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE guild_id = ? AND id = ? AND version = ?",
+    )
+    .bind(new_state.as_str())
+    .bind(plan_json)
+    .bind(guild_id)
+    .bind(plan_id)
+    .bind(expected_version)
+    .execute(&mut *transaction)
+    .await?;
+
+    let updated_row = sqlx::query(
+        "SELECT id, guild_id, version, state, plan_json, created_by, created_at, updated_at
+         FROM plans
+         WHERE guild_id = ? AND id = ?",
+    )
+    .bind(guild_id)
+    .bind(plan_id)
+    .fetch_one(&mut *transaction)
+    .await?;
+    let updated = row_to_stored_plan(&updated_row)?;
+
+    transaction.commit().await?;
+    Ok(PlanTransitionOutcome::Updated(updated))
 }
 
 /// Lista los últimos planes de un servidor (más recientes primero).
@@ -417,6 +508,96 @@ mod tests {
         .await
         .expect("contar operaciones");
         assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn transitions_plan_state_and_validates_version_and_origin() {
+        let pool = memory_pool().await;
+        let plan = sample_plan(100, "plan-1");
+        save_plan(&pool, &plan, 42).await.expect("guardar plan");
+
+        let wrong_version = transition_plan_state(
+            &pool,
+            100,
+            "plan-1",
+            2,
+            &[PlanState::Pending],
+            PlanState::Approved,
+        )
+        .await
+        .expect("transición");
+        assert_eq!(
+            wrong_version,
+            PlanTransitionOutcome::VersionMismatch { current_version: 1 }
+        );
+
+        let wrong_guild = transition_plan_state(
+            &pool,
+            200,
+            "plan-1",
+            1,
+            &[PlanState::Pending],
+            PlanState::Approved,
+        )
+        .await
+        .expect("transición");
+        assert_eq!(wrong_guild, PlanTransitionOutcome::NotFound);
+
+        let approved = transition_plan_state(
+            &pool,
+            100,
+            "plan-1",
+            1,
+            &[PlanState::Pending],
+            PlanState::Approved,
+        )
+        .await
+        .expect("transición");
+        let PlanTransitionOutcome::Updated(approved) = approved else {
+            panic!("debería actualizarse");
+        };
+        assert_eq!(approved.state, PlanState::Approved);
+        assert_eq!(approved.plan.state, PlanState::Approved);
+        assert!(approved.plan.approved_at.is_some());
+
+        let read_back = get_plan(&pool, 100, "plan-1")
+            .await
+            .expect("consultar")
+            .expect("plan existente");
+        assert_eq!(read_back.plan, approved.plan);
+        assert_eq!(read_back.state, PlanState::Approved);
+
+        let not_allowed = transition_plan_state(
+            &pool,
+            100,
+            "plan-1",
+            1,
+            &[PlanState::Pending],
+            PlanState::Cancelled,
+        )
+        .await
+        .expect("transición");
+        assert_eq!(
+            not_allowed,
+            PlanTransitionOutcome::NotAllowed {
+                current_state: PlanState::Approved
+            }
+        );
+
+        let cancelled = transition_plan_state(
+            &pool,
+            100,
+            "plan-1",
+            1,
+            &[PlanState::Pending, PlanState::Approved],
+            PlanState::Cancelled,
+        )
+        .await
+        .expect("transición");
+        assert!(matches!(
+            cancelled,
+            PlanTransitionOutcome::Updated(stored) if stored.state == PlanState::Cancelled
+        ));
     }
 
     #[test]

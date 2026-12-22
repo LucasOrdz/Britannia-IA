@@ -1,8 +1,27 @@
-//! Manejo central de errores del framework de comandos.
+//! Manejo central de eventos e interacciones del framework de comandos.
 
+use poise::serenity_prelude::{FullEvent, Interaction};
 use tracing::error;
 
 use crate::bot::{BotData, Error};
+
+/// Punto de entrada de eventos no gestionados por poise (botones de planes).
+pub fn handle_event<'a>(
+    framework: poise::FrameworkContext<'a, BotData, Error>,
+    event: &'a FullEvent,
+) -> poise::BoxFuture<'a, Result<(), Error>> {
+    Box::pin(async move {
+        if let FullEvent::InteractionCreate {
+            interaction: Interaction::Component(component),
+        } = event
+            && let Err(error) =
+                crate::bot::interactions::handle_component(framework, component).await
+        {
+            error!(%error, "error al manejar una interacción de botón");
+        }
+        Ok(())
+    })
+}
 
 /// Traduce los errores de poise a logs y respuestas claras en español.
 pub async fn on_error(error: poise::FrameworkError<'_, BotData, Error>) {

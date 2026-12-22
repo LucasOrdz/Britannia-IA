@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod events;
+pub mod interactions;
 pub mod permissions;
 
 use std::sync::Arc;
@@ -52,7 +53,10 @@ pub async fn run(
             commands::analyze(),
             commands::organize(),
             commands::plan(),
+            commands::approve(),
+            commands::cancel(),
         ],
+        event_handler: events::handle_event,
         on_error: |error| Box::pin(events::on_error(error)),
         // Los mensajes del bot nunca deben mencionar a @everyone, roles ni usuarios.
         allowed_mentions: Some(

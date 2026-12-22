@@ -8,4 +8,7 @@ pub mod models;
 pub mod repository;
 
 pub use models::StoredPlan;
-pub use repository::{DatabaseError, get_plan, init_pool, list_plans, save_plan};
+pub use repository::{
+    DatabaseError, PlanTransitionOutcome, get_plan, init_pool, list_plans, save_plan,
+    transition_plan_state,
+};

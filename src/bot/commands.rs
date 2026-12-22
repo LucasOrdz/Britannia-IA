@@ -4,12 +4,17 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use crate::ai::PlannerAgent;
+use crate::bot::interactions::{
+    format_validation_errors, plan_action_components, plan_summary_embed,
+};
 use crate::bot::permissions::check_analyze;
 use crate::bot::{Context, Error};
-use crate::database::{StoredPlan, repository};
+use crate::database::StoredPlan;
+use crate::database::repository::{self, PlanTransitionOutcome};
 use crate::discord::guild::GuildSnapshot;
-use crate::operations::plan::Plan;
-use crate::operations::validation::{BotAuthority, ValidationReport, validate_plan_with_authority};
+use crate::operations::approval::{ApprovalFlow, ApprovalOutcome};
+use crate::operations::plan::PlanState;
+use crate::operations::validation::{BotAuthority, validate_plan_with_authority};
 use crate::organization::analyzer::ServerAnalysis;
 
 /// Muestra el estado del bot y un resumen básico del servidor.
@@ -73,7 +78,7 @@ pub async fn status(ctx: Context<'_>) -> Result<(), Error> {
     }
     let _ = write!(
         message,
-        "- Comandos: `/status`, `/analyze`, `/organize`, `/plan`"
+        "- Comandos: `/status`, `/analyze`, `/organize`, `/plan`, `/approve`, `/cancel`"
     );
 
     reply_ephemeral(ctx, message).await
@@ -251,9 +256,16 @@ pub async fn organize(ctx: Context<'_>) -> Result<(), Error> {
         .await;
     }
 
-    // Vista previa obligatoria (solo lectura): mostrar resumen sin ejecutar.
-    let preview = format_plan_preview(&plan, &validation);
-    reply_ephemeral(ctx, preview).await
+    // Vista previa obligatoria (solo lectura): embed resumen con botones de
+    // aprobación. El plan todavía no se ejecuta.
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(plan_summary_embed(&plan))
+            .components(plan_action_components(&plan))
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Construye el contexto de permisos/jerarquía del bot desde la caché.
@@ -427,54 +439,285 @@ fn format_stored_plan(stored: &StoredPlan) -> String {
     message
 }
 
-/// Genera el texto de vista previa de un plan válido, listo para aprobarse.
-fn format_plan_preview(plan: &Plan, _validation: &ValidationReport) -> String {
-    let mut message = String::new();
-    let _ = writeln!(
-        message,
-        "**Plan de reorganización (vista previa — solo lectura)**"
-    );
-    let _ = writeln!(message, "ID: {} · Versión: {}", plan.id, plan.version);
-    let _ = writeln!(
-        message,
-        "Estado: pendiente de aprobación (guardado en SQLite)"
-    );
-    let _ = writeln!(message, "Servidor ID: {}", plan.guild_id);
-    let _ = writeln!(
-        message,
-        "Operaciones: {} (creaciones {}, movimientos {}, renombrados {}, eliminaciones {})",
-        plan.summary.total_operations,
-        plan.summary.creations,
-        plan.summary.moves,
-        plan.summary.renames,
-        plan.summary.deletions,
-    );
-
-    if plan.summary.destructive_operations {
-        message.push_str("\n⚠️ Este plan incluye **eliminaciones** (operación destructiva).\n");
-    }
-    if plan.summary.mass_operations {
-        message.push_str(
-            "\n⚠️ Este es un plan **masivo** (más de 5 operaciones o más de 2 eliminaciones).\n",
-        );
+/// Aprueba un plan pendiente guardado en SQLite.
+///
+/// Valida permisos, servidor, versión y que el plan siga siendo válido contra
+/// el servidor actual. Los planes con eliminaciones o masivos requieren una
+/// confirmación adicional que se implementará en la próxima pasada.
+#[poise::command(slash_command, guild_only)]
+pub async fn approve(
+    ctx: Context<'_>,
+    #[description = "ID del plan a aprobar"] id: String,
+    #[description = "Versión del plan (opcional)"] version: Option<u32>,
+) -> Result<(), Error> {
+    let permission = check_analyze(ctx).await;
+    if let Some(message) = permission.denial_message("approve") {
+        return reply_ephemeral(ctx, message).await;
     }
 
-    message.push_str("\n**Operaciones propuestas:**\n");
-    for operation in &plan.operations {
-        let _ = writeln!(
-            message,
-            "- {} `({})`: {}",
-            operation.id,
-            operation_type_label(&operation.r#type),
-            operation.reason
-        );
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+    let guild_id = guild_id.get();
+    let plan_id = id.trim();
+    if plan_id.is_empty() {
+        return reply_ephemeral(ctx, "Debes indicar el ID del plan a aprobar.").await;
     }
 
-    message.push_str(
-        "\nEl plan quedó guardado como pendiente de aprobación. \
-         El comando `/approve` se habilitará en la Fase 5 (todavía no está disponible).",
-    );
-    message
+    let stored = match load_plan_or_reply(ctx, guild_id, plan_id).await? {
+        Some(stored) => stored,
+        None => return Ok(()),
+    };
+    if let Some(requested_version) = version
+        && requested_version != stored.version
+    {
+        return reply_ephemeral(
+            ctx,
+            format!(
+                "La versión indicada ({requested_version}) no coincide con la versión actual del plan ({}).",
+                stored.version
+            ),
+        )
+        .await;
+    }
+
+    let Some(snapshot) = cached_snapshot(ctx) else {
+        return reply_ephemeral(
+            ctx,
+            "No pude leer este servidor desde la caché del bot. Inténtalo de nuevo en unos segundos.",
+        )
+        .await;
+    };
+    let authority = bot_authority(ctx);
+    let validation =
+        validate_plan_with_authority(&stored.plan, &snapshot, false, authority.as_ref());
+    let flow = ApprovalFlow::for_plan(guild_id, stored.version);
+
+    match flow.approve(
+        &stored.plan,
+        ctx.author().id.get(),
+        permission.is_allowed(),
+        &validation,
+    ) {
+        ApprovalOutcome::Approved => {
+            match repository::transition_plan_state(
+                &ctx.data().db,
+                guild_id,
+                &stored.id,
+                stored.version,
+                &[PlanState::Pending],
+                PlanState::Approved,
+            )
+            .await
+            {
+                Ok(PlanTransitionOutcome::Updated(updated)) => {
+                    ctx.send(
+                        poise::CreateReply::default()
+                            .content(format!(
+                                "Plan `{}` aprobado. La ejecución automática se conectará en la próxima pasada.",
+                                updated.id.replace('`', "'")
+                            ))
+                            .embed(plan_summary_embed(&updated.plan))
+                            .components(plan_action_components(&updated.plan))
+                            .ephemeral(true),
+                    )
+                    .await?;
+                    Ok(())
+                }
+                Ok(PlanTransitionOutcome::NotFound) => {
+                    reply_ephemeral(ctx, "El plan ya no existe en este servidor.").await
+                }
+                Ok(PlanTransitionOutcome::VersionMismatch { current_version }) => {
+                    reply_ephemeral(
+                        ctx,
+                        format!(
+                            "La versión del plan cambió (actual: {current_version}). Vuelve a revisarlo."
+                        ),
+                    )
+                    .await
+                }
+                Ok(PlanTransitionOutcome::NotAllowed { current_state }) => {
+                    reply_ephemeral(
+                        ctx,
+                        format!("El plan ya no está pendiente (estado actual: {current_state})."),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    reply_ephemeral(
+                        ctx,
+                        format!("No se pudo guardar el estado aprobado en SQLite: {error}"),
+                    )
+                    .await
+                }
+            }
+        }
+        ApprovalOutcome::RequiresDestructiveConfirmation {
+            destructive_operation_ids,
+        } => {
+            reply_ephemeral(
+                ctx,
+                format!(
+                    "Este plan incluye eliminaciones y requiere confirmación adicional específica (operaciones: {}). \
+                     Esa confirmación llegará en la próxima pasada; el plan sigue pendiente.",
+                    destructive_operation_ids.join(", ")
+                ),
+            )
+            .await
+        }
+        ApprovalOutcome::RequiresMassConfirmation { operation_count } => {
+            reply_ephemeral(
+                ctx,
+                format!(
+                    "Este plan es masivo ({operation_count} operaciones) y requiere confirmación adicional. \
+                     Esa confirmación llegará en la próxima pasada; el plan sigue pendiente."
+                ),
+            )
+            .await
+        }
+        ApprovalOutcome::AlreadyProcessed => {
+            reply_ephemeral(
+                ctx,
+                format!(
+                    "El plan `{}` ya no está pendiente (estado actual: {}).",
+                    stored.id.replace('`', "'"),
+                    stored.state
+                ),
+            )
+            .await
+        }
+        ApprovalOutcome::Invalid { report } => {
+            reply_ephemeral(
+                ctx,
+                format!(
+                    "El plan no pasó la validación:\n{}",
+                    format_validation_errors(&report)
+                ),
+            )
+            .await
+        }
+    }
+}
+
+/// Cancela un plan pendiente o aprobado guardado en SQLite.
+#[poise::command(slash_command, guild_only)]
+pub async fn cancel(
+    ctx: Context<'_>,
+    #[description = "ID del plan a cancelar"] id: String,
+    #[description = "Versión del plan (opcional)"] version: Option<u32>,
+) -> Result<(), Error> {
+    let permission = check_analyze(ctx).await;
+    if let Some(message) = permission.denial_message("cancel") {
+        return reply_ephemeral(ctx, message).await;
+    }
+
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+    let guild_id = guild_id.get();
+    let plan_id = id.trim();
+    if plan_id.is_empty() {
+        return reply_ephemeral(ctx, "Debes indicar el ID del plan a cancelar.").await;
+    }
+
+    let stored = match load_plan_or_reply(ctx, guild_id, plan_id).await? {
+        Some(stored) => stored,
+        None => return Ok(()),
+    };
+    if let Some(requested_version) = version
+        && requested_version != stored.version
+    {
+        return reply_ephemeral(
+            ctx,
+            format!(
+                "La versión indicada ({requested_version}) no coincide con la versión actual del plan ({}).",
+                stored.version
+            ),
+        )
+        .await;
+    }
+
+    match repository::transition_plan_state(
+        &ctx.data().db,
+        guild_id,
+        &stored.id,
+        stored.version,
+        &[PlanState::Pending, PlanState::Approved],
+        PlanState::Cancelled,
+    )
+    .await
+    {
+        Ok(PlanTransitionOutcome::Updated(updated)) => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(format!(
+                        "Plan `{}` cancelado: no se ejecutará.",
+                        updated.id.replace('`', "'")
+                    ))
+                    .embed(plan_summary_embed(&updated.plan))
+                    .components(plan_action_components(&updated.plan))
+                    .ephemeral(true),
+            )
+            .await?;
+            Ok(())
+        }
+        Ok(PlanTransitionOutcome::NotFound) => {
+            reply_ephemeral(ctx, "El plan ya no existe en este servidor.").await
+        }
+        Ok(PlanTransitionOutcome::VersionMismatch { current_version }) => {
+            reply_ephemeral(
+                ctx,
+                format!(
+                    "La versión del plan cambió (actual: {current_version}). Vuelve a revisarlo."
+                ),
+            )
+            .await
+        }
+        Ok(PlanTransitionOutcome::NotAllowed { current_state }) => {
+            reply_ephemeral(
+                ctx,
+                format!("El plan no se puede cancelar en su estado actual ({current_state})."),
+            )
+            .await
+        }
+        Err(error) => {
+            reply_ephemeral(
+                ctx,
+                format!("No se pudo guardar el estado cancelado en SQLite: {error}"),
+            )
+            .await
+        }
+    }
+}
+
+/// Lee un plan del servidor o responde con un error claro si no existe.
+async fn load_plan_or_reply(
+    ctx: Context<'_>,
+    guild_id: u64,
+    plan_id: &str,
+) -> Result<Option<StoredPlan>, Error> {
+    match repository::get_plan(&ctx.data().db, guild_id, plan_id).await {
+        Ok(Some(stored)) => Ok(Some(stored)),
+        Ok(None) => {
+            reply_ephemeral(
+                ctx,
+                format!(
+                    "No encontré el plan `{}` en este servidor.",
+                    plan_id.replace('`', "'")
+                ),
+            )
+            .await?;
+            Ok(None)
+        }
+        Err(error) => {
+            reply_ephemeral(
+                ctx,
+                format!("No se pudo leer el plan desde SQLite: {error}"),
+            )
+            .await?;
+            Ok(None)
+        }
+    }
 }
 
 /// Etiqueta corta del tipo de operación para la vista previa.
